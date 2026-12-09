@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ══════════════════════════════════════════════════════════════
+         亮色（系统未开深色）基础主题。
+
+         为什么不再直接用 @android:style/Theme.Material.NoActionBar：
+         那是**暗色**主题 —— 系统是亮色时，启动窗口先铺暗底、WebView 也报
+         prefers-color-scheme: dark，网页按暗色渲染一帧后才被纠正成亮色，
+         用户看到的就是「启动闪一下黑，再变白」（2026-10-22 反馈）。
+         现在底色/主题都按 values 与 values-night 分开，系统是哪个就用哪个。
+         ══════════════════════════════════════════════════════════════ -->
+    <style name="Theme.Ryken.Base" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <!-- 启动窗口 + Activity 窗口底色：与网页 CSS 变量 bg 同值，衔接时看不出边界 -->
+        <item name="android:windowBackground">@color/app_bg</item>
+        <item name="android:colorBackground">@color/app_bg</item>
+        <!-- 启动窗口里的状态栏/导航栏也不要用暗条（运行时 MainActivity 会改成透明） -->
+        <item name="android:statusBarColor">@color/app_bg</item>
+        <item name="android:navigationBarColor">@color/app_bg</item>
+        <!-- 亮底 → 状态栏图标用深色 -->
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
+    <!-- 实际使用的主题。values-v31 里会基于同一个 Base 追加系统启动画面的属性 -->
+    <style name="Theme.Ryken" parent="Theme.Ryken.Base" />
+</resources>

@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 自适应图标底色：与 ryken.cn 官网 logo 完全一致的品牌红 -->
-    <color name="ic_bg">#FF0000</color>
+    <!-- 自适应图标底色：深青，与新图标（阶梯标识）配套 -->
+    <color name="ic_bg">#FF101E24</color>
+
+    <!-- 启动窗口（Android 12+ 的系统启动画面 / 12 以下的 starting window）底色。
+         必须与网页 CSS 变量 bg 同值：亮色 #EEF1F6、暗色 #080A0F（见 values-night/colors.xml）。
+         否则「系统亮色 + 启动窗暗色」就会黑闪一下再变白（用户 2026-10-22 反馈）。 -->
+    <color name="app_bg">#FFEEF1F6</color>
 </resources>

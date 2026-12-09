@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- API 31 + 深色模式：系统启动画面用暗底（@color/app_bg 的 night 版本）。
+         ⚠ 必须单独建 values-night-v31：资源匹配时 night 限定符优先于 version，
+         只有 values-night 的话，v31 的 splash 属性会被 values-night/themes.xml 盖掉。 -->
+    <style name="Theme.Ryken" parent="Theme.Ryken.Base">
+        <item name="android:windowSplashScreenBackground">@color/app_bg</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+    </style>
+</resources>

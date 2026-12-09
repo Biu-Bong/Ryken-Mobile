@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ══════════════════════════════════════════════════════════════
+         Android 12+（API 31）系统启动画面。
+         这个画面由系统绘制、**无法关闭**，能做的只有让它跟 App 主题一致：
+         底色取 @color/app_bg（亮色 #F6F8FB / 暗色 #080A0F，见 values-night）。
+         以前没声明这两个属性，系统回落到 windowBackground 的默认值 ——
+         在亮色系统上就是「暗底 → 白页」的黑闪。
+         ══════════════════════════════════════════════════════════════ -->
+    <style name="Theme.Ryken" parent="Theme.Ryken.Base">
+        <item name="android:windowSplashScreenBackground">@color/app_bg</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+    </style>
+</resources>

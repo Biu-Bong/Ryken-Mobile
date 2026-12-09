@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-#  Ryken Mobile 手机端上位机 — 一键编译 APK（Git Bash / Linux / macOS）
+#  RK Metter 手机端上位机 — 一键编译 APK（Git Bash / Linux / macOS）
 #  与 build.bat 等价。换机器/换目录只要设好 JAVA_HOME 和 ANDROID_HOME。
 # ============================================================
 set -euo pipefail
@@ -43,7 +43,7 @@ echo "[1/3] 同步网页资源到 APK"
 mkdir -p app/src/main/assets/www/assets/js app/src/main/assets/www/assets/css
 cp -f ../index.html                         app/src/main/assets/www/
 cp -f ../assets/css/app.css                 app/src/main/assets/www/assets/css/
-for f in app.js chart.js transport.js ryken-protocol.js demo.js; do
+for f in app.js chart.js export-image.js transport.js ryken-protocol.js color-picker.js demo.js; do
   cp -f "../assets/js/$f" app/src/main/assets/www/assets/js/
 done
 

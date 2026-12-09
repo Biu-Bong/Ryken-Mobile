@@ -6,7 +6,38 @@
 <meta name="theme-color" content="#0b0e14" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-<title>RYKEN 功率表</title>
+<title>RK Metter 功率表</title>
+<script>
+/* ═══ 首帧主题（必须放在样式表之前）═══
+   app.css 的默认值是暗色，主题要等 app.js 的 boot() 才切 —— 系统是亮色时，
+   页面就会先画一帧暗色再变白（用户 2026-10-22：启动「黑闪一下」）。
+   这里在第一次绘制前把 data-theme 定好：
+   · Android：直接问原生 Ryken.nightMode()（WebView 的 prefers-color-scheme 跟随 App 主题，不可靠）
+   · 浏览器：回落 matchMedia
+   同时把 __sysNight 填上，app.js 的 applyTheme() 直接复用，不会二次翻转。 */
+(function () {
+  try {
+    var raw = {};
+    try { raw = JSON.parse(localStorage.getItem('ryken.cfg') || '{}') || {}; } catch (e) {}
+    var night;
+    try {
+      if (window.Ryken && typeof window.Ryken.nightMode === 'function') night = !!window.Ryken.nightMode();
+      else night = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    } catch (e) {
+      night = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    }
+    window.__sysNight = night;
+    /* 与 app.js load() 的 cfgV<5 迁移保持一致：老配置一律按「跟随系统」 */
+    var pref = (raw.cfgV >= 5 ? raw.theme : 'auto') || 'auto';
+    var theme = pref === 'auto' ? (night ? 'dark' : 'light') : pref;
+    document.documentElement.dataset.theme = theme;
+    if (theme === 'dark' && raw.amoled) document.documentElement.classList.add('amoled');
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content',
+      theme === 'light' ? '#f6f8fb' : (raw.amoled ? '#000000' : '#0b0e14'));
+  } catch (e) {}
+})();
+</script>
 <link rel="stylesheet" href="assets/css/app.css" />
 <script>
 // 早期错误上报（非 module，保证在模块加载失败时也能跑）
@@ -14,12 +45,12 @@ window.__rykenErr = [];
 window.addEventListener('error', function (e) {
   var msg = (e.message || '') + ' @' + (e.filename || '') + ':' + (e.lineno || 0);
   window.__rykenErr.push(msg);
-  if (window.console) console.error('[RYKEN] ' + msg);
+  if (window.console) console.error('[RKMetter] ' + msg);
 }, true);
 window.addEventListener('unhandledrejection', function (e) {
   var msg = 'unhandledrejection: ' + (e.reason && (e.reason.message || e.reason));
   window.__rykenErr.push(msg);
-  if (window.console) console.error('[RYKEN] ' + msg);
+  if (window.console) console.error('[RKMetter] ' + msg);
 });
 </script>
 </head>
@@ -34,8 +65,12 @@ window.addEventListener('unhandledrejection', function (e) {
        固件号可点，跳到「固件」页。 -->
   <header class="topbar">
     <div class="brand">
-      <span class="brand-rk">RK</span>
-      <span class="brand-en">RYKEN</span>
+      <!-- 阶梯标识：五级下降 + 归零，与 App 图标同一形状（128 画布，笔画 10） -->
+      <svg class="brand-mark" viewBox="0 0 128 128" fill="none" aria-hidden="true"
+           stroke="currentColor" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M18 38H46V64H78V92H110"/>
+      </svg>
+      <span class="brand-tx">RK <b>Metter</b></span>
     </div>
     <div class="tb-info">
       <!-- 竖屏 2×2 列优先：DOM 顺序 = 左列(固件号→软件版本号) → 右列(型号→SN)。
@@ -45,7 +80,7 @@ window.addEventListener('unhandledrejection', function (e) {
         <i>固件</i><b id="devVer">—</b>
       </button>
       <!-- 软件版本号：文本由 boot() 从 #appVer 同步，保持单一来源 -->
-      <span class="tb-i tb-ver" id="tbVer">v0.5.4-beta22</span>
+      <span class="tb-i tb-ver" id="tbVer">v1.1.1</span>
       <span class="tb-i ti ti-model"><i>型号</i><b id="devName">—</b></span>
       <span class="tb-i ti ti-sn"><i>SN</i><b id="devSn">—</b></span>
     </div>
@@ -249,8 +284,8 @@ window.addEventListener('unhandledrejection', function (e) {
         <div class="fw-row fw-src"><span>更新源</span>
           <div class="fw-src-box">
             <span class="seg-tabs mini" id="fwSrcSeg">
-              <button class="seg" data-val="official">官方源</button>
-              <button class="seg" data-val="ys">永硕源</button>
+              <button class="seg" data-val="official">内置源</button>
+              <button class="seg" data-val="ys">镜像源</button>
               <button class="seg" data-val="custom">自定义</button>
             </span>
             <input id="fwUrl" type="text" placeholder="自定义源：任意含版本号的页面 / 直链 txt" />
@@ -266,7 +301,7 @@ window.addEventListener('unhandledrejection', function (e) {
           <b>怎么刷：</b>按住测试仪「返回」键 → 插上数据线 → 设备进入 U 盘模式
           （电脑上挂出 RKX3IAP 与 RKX3 两个盘；手机上只挂出 RKX3IAP）→
           点「立即升级」，App 会把选好的 bin 写进 RKX3IAP，并等设备烧录完成。
-          <br>⚠ 进 U 盘模式<b>必须由人按住「返回」键</b>（硬件路径，唯一的官方入口）。
+          <br>⚠ 进 U 盘模式<b>必须由人按住「返回」键</b>（硬件路径，没有软件入口）。
           <br>另注：手机端只挂载第一个盘，换 LOGO / 换主题（文件在 RKX3 数据盘）仍需用电脑。
         </div>
       </div>
@@ -294,139 +329,345 @@ window.addEventListener('unhandledrejection', function (e) {
       </div>
     </section>
 
-    <!-- ─────── 5. 设置 ─────── -->
+    <!-- ─────── 5. 设置 ───────
+         分层导航：
+           · 竖屏：首页 5 个大项 → 点进去是下一级页面（顶部返回）
+           · 横屏/平板：左栏当前层级菜单 + 右栏内容，下钻时左栏换成二级菜单
+         所有原有控件 ID 原样保留，app.js 的绑定逻辑不变。 -->
     <section class="view" id="view-set">
-      <div class="card">
-        <div class="card-hd"><span>主题</span></div>
-        <span class="seg-tabs" id="themeSeg">
-          <button class="seg is-active" data-t="dark">暗色</button>
-          <button class="seg" data-t="light">亮色</button>
-          <button class="seg" data-t="auto">跟随系统</button>
-        </span>
-      </div>
+      <div class="set-shell">
+        <header class="set-hd" id="setHd">
+          <div class="set-hd-l">设置</div>
+          <div class="set-hd-r">
+            <button class="set-back" id="setBack" type="button" aria-label="返回上一级">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+            </button>
+            <h2 class="set-title" id="setTitle"><span id="setTitleCur">设置</span><span id="setTitlePrev" class="alt">设置</span></h2>
+          </div>
+        </header>
 
-      <div class="card">
-        <div class="card-hd"><span>屏幕方向</span></div>
-        <span class="seg-tabs" id="orientSeg">
-          <button class="seg is-active" data-o="auto">自动</button>
-          <button class="seg" data-o="portrait">竖屏</button>
-          <button class="seg" data-o="landscape">横屏</button>
-        </span>
-      </div>
+        <div class="set-body">
+          <aside class="set-nav" id="setNav" hidden>
+            <div class="set-nav-hd">功能</div>
+            <div class="set-nav-list" id="setNavRoot"></div>
+            <div class="set-nav-list" id="setNavSub" hidden></div>
+          </aside>
 
-      <div class="card">
-        <div class="card-hd"><span>曲线坐标偏移倍数</span></div>
-        <div class="fw-row">
-          <span>电压曲线</span>
-          <span class="num-edit"><button data-num="ov" data-d="-0.05">−</button><input id="sOv" value="1.05" inputmode="decimal" /><button data-num="ov" data-d="0.05">+</button></span>
-        </div>
-        <div class="fw-row">
-          <span>电流曲线</span>
-          <span class="num-edit"><button data-num="oi" data-d="-0.05">−</button><input id="sOi" value="1.1" inputmode="decimal" /><button data-num="oi" data-d="0.05">+</button></span>
-        </div>
-        <div class="fw-row">
-          <span>功率曲线</span>
-          <span class="num-edit"><button data-num="op" data-d="-0.05">−</button><input id="sOp" value="1.15" inputmode="decimal" /><button data-num="op" data-d="0.05">+</button></span>
-        </div>
-      </div>
+          <div class="set-pages" id="setPages">
 
-      <div class="card">
-        <div class="card-hd"><span>显示</span></div>
-        <div class="sw-row"><span>启用功率曲线面积填充</span><label class="sw"><input type="checkbox" id="sArea" checked /><i></i></label></div>
-        <div class="sw-row"><span>显示网格线</span><label class="sw"><input type="checkbox" id="sGrid" checked /><i></i></label></div>
-        <div class="sw-row"><span>屏幕常亮</span><label class="sw"><input type="checkbox" id="sKeepOn" /><i></i></label></div>
-        <div class="sw-row"><span>记录中保持屏幕常亮<em class="sub">防止息屏丢数据</em></span><label class="sw"><input type="checkbox" id="sKeepOnRec" checked /><i></i></label></div>
-        <div class="sw-row"><span>暗色模式使用 A 屏黑主题</span><label class="sw"><input type="checkbox" id="sAmoled" /><i></i></label></div>
-        <div class="sw-row"><span>隐藏状态栏</span><label class="sw"><input type="checkbox" id="sHideStatus" /><i></i></label></div>
-        <div class="sw-row"><span>横屏时自动隐藏状态栏</span><label class="sw"><input type="checkbox" id="sHideStatusLand" /><i></i></label></div>
-        <div class="sw-row"><span>左右滑动切换页面</span><label class="sw"><input type="checkbox" id="sSwipeNav" /><i></i></label></div>
-        <div class="sw-row"><span>演示模式（无设备时显示演示数据）</span><label class="sw"><input type="checkbox" id="sDemo" /><i></i></label></div>
-      </div>
+            <!-- ① 首页 -->
+            <section class="set-page is-on" data-page="root">
+              <div class="set-catlist">
+                <button class="set-cat" type="button" data-cat="appearance">
+                  <span class="set-cat-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8.4"/><path d="M12 3.6a8.4 8.4 0 000 16.8z" fill="currentColor" stroke="none" opacity=".35"/></svg></span>
+                  <span class="set-cat-tx"><b>外观与屏幕</b><i id="sumAppearance">深色 · 自动旋转</i></span>
+                  <svg class="set-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5l7 7-7 7"/></svg>
+                </button>
 
-      <div class="card">
-        <div class="card-hd"><span>曲线缓存</span></div>
-        <!-- 对标官方上位机：缓存大小 100–2000M、默认 100M；下方实时估算当前采样率下可录时长 -->
-        <div class="fw-row">
-          <span>缓存大小</span>
-          <span class="num-edit"><button data-num="bufmb" data-d="-100">−</button><input id="sBufMB" value="100" inputmode="numeric" /><button data-num="bufmb" data-d="100">+</button><i>MB</i></span>
-        </div>
-        <div class="fw-row"><span>约可录</span><b id="sBufTime">—</b></div>
-        <div class="fw-hint show">范围 100–1000 MB。修改后曲线数据清空、立即生效；默认档 50SPS + 100MB ≈ 6 小时。</div>
-      </div>
+                <button class="set-cat" type="button" data-cat="curve">
+                  <span class="set-cat-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg></span>
+                  <span class="set-cat-tx"><b>曲线与显示</b><i id="sumCurve">11 条曲线 · 缓存 100 MB</i></span>
+                  <svg class="set-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5l7 7-7 7"/></svg>
+                </button>
 
-      <div class="card">
-        <div class="card-hd"><span>曲线读数停留时间</span></div>
-        <!-- 用分段按钮而不是原生 select：WebView 里的 select 是系统控件、弹原生选择器，
-             样式完全不受控，在深色界面里非常突兀（用户 2026-10-11 反馈）。 -->
-        <span class="seg-tabs" id="tipHoldSeg">
-          <button class="seg" data-h="3000">3 秒</button>
-          <button class="seg" data-h="5000">5 秒</button>
-          <button class="seg" data-h="10000">10 秒</button>
-          <button class="seg" data-h="30000">30 秒</button>
-          <button class="seg" data-h="0">常驻</button>
-        </span>
-      </div>
+                <button class="set-cat" type="button" data-cat="interact">
+                  <span class="set-cat-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 12h16M9 7l-5 5 5 5M15 7l5 5-5 5"/></svg></span>
+                  <span class="set-cat-tx"><b>交互</b><i id="sumInteract">点按切换 · 动画开 · 演示模式</i></span>
+                  <svg class="set-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5l7 7-7 7"/></svg>
+                </button>
 
-      <div class="card">
-        <div class="card-hd"><span>曲线颜色</span></div>
-        <div class="color-grid" id="colorGrid"></div>
-      </div>
+                <button class="set-cat" type="button" data-cat="advanced">
+                  <span class="set-cat-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14.5 6.5a3.8 3.8 0 01-5.2 5.2L4 17v3h3l5.3-5.3a3.8 3.8 0 015.2-5.2l-2.4 2.4 2.7 2.7 2.4-2.4a3.8 3.8 0 01-4.7 4.7"/></svg></span>
+                  <span class="set-cat-tx"><b>高级</b><i>调试工具 · 日志诊断 · 恢复默认</i></span>
+                  <svg class="set-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5l7 7-7 7"/></svg>
+                </button>
 
-      <div class="card">
-        <div class="card-hd">
-          <span>原始数据 · 协议调试</span>
-          <div class="hd-actions">
-            <button class="icon-btn" id="btnDbgTry">试读</button>
-            <button class="icon-btn" id="btnDbgReconnect">重连</button>
-            <button class="icon-btn" id="btnDbgSnap">快照</button>
-            <button class="icon-btn" id="btnDbgCopy">复制</button>
-            <button class="icon-btn" id="btnDbgClear">清空</button>
+                <button class="set-cat set-cat-acc is-open" type="button" data-cat="about" aria-expanded="true" aria-controls="setAbout">
+                  <span class="set-cat-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8.4"/><path d="M12 10.6v5.2M12 7.8v.2"/></svg></span>
+                  <span class="set-cat-tx"><b>关于</b><i id="sumAbout">RK Metter · MIT</i></span>
+                  <svg class="set-chev set-acc-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5l7 7-7 7"/></svg>
+                </button>
+
+                <!-- 关于：一级菜单里默认展开的内联块（横屏时右栏直接显示它） -->
+                <div class="set-acc is-open" id="setAbout">
+                  <div class="set-acc-in">
+                    <div class="set-sec">版本</div>
+                    <div class="set-card">
+                      <!-- 版本与更新：左「标题 + 版本号」，右「检查更新」。
+                           检查结果以括号形式接在版本号右边（（有新版本）/（已是最新）），
+                           不再单独占一列 —— 单独一列时它永远卡在标题与版本两行之间（用户 2026-10-22）。 -->
+                      <div class="set-row">
+                        <span class="set-tx">
+                          <b>版本与更新</b>
+                          <span class="ver-line"><i id="aboutVer">V1.1.1</i><span class="ver-tag" id="appNew"></span></span>
+                          <span id="appVer" hidden>v1.1.1</span>
+                        </span>
+                        <button class="set-mini" type="button" id="btnAppUpdate">检查更新</button>
+                      </div>
+                    </div>
+
+                    <div class="set-sec">设备</div>
+                    <div class="set-card">
+                      <div class="set-kv"><span>型号</span><b id="aboutDevName">—</b></div>
+                      <div class="set-kv"><span>SN</span><b id="aboutSn">—</b></div>
+                      <div class="set-kv"><span>固件版本</span><b id="aboutFw">—</b></div>
+                      <div class="set-kv"><span>USB</span><b id="aboutUsb">—</b></div>
+                    </div>
+
+                    <div class="set-sec">支持</div>
+                    <div class="set-card">
+                      <a class="set-row set-link" href="https://github.com/Biu-Bong/Ryken-Mobile" target="_blank" rel="noopener">
+                        <span class="set-tx"><b>开源仓库</b><i>GitHub · Biu-Bong</i></span>
+                        <svg class="set-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5l7 7-7 7"/></svg>
+                      </a>
+                    </div>
+
+                    <div class="set-sec">支持作者</div>
+                    <p class="set-reward-desc">这个工具帮到了你的话，可以请作者喝杯咖啡。完全自愿，不影响任何功能。</p>
+                    <div class="set-reward-full">
+                      <img class="reward-img reward-dark" src="assets/img/reward_dark.jpg" alt="赞赏码" />
+                      <img class="reward-img reward-light" src="assets/img/reward_light.jpg" alt="赞赏码" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <p class="set-foot">开关类设置即时生效 · 曲线颜色点「保存」后生效</p>
+            </section>
+
+            <!-- ② 外观与屏幕 -->
+            <section class="set-page" data-page="appearance">
+              <div class="set-sec">主题与方向</div>
+              <div class="set-card">
+                <div class="set-row"><span class="set-tx"><b>主题</b><i>跟随系统时随深色模式自动切换</i></span></div>
+                <div class="set-segblock">
+                  <span class="seg-tabs" id="themeSeg">
+                    <button class="seg" data-t="dark">深色</button>
+                    <button class="seg" data-t="light">浅色</button>
+                    <button class="seg" data-t="auto">跟随系统</button>
+                  </span>
+                </div>
+                <div class="set-row"><span class="set-tx"><b>屏幕方向</b></span></div>
+                <div class="set-segblock">
+                  <span class="seg-tabs" id="orientSeg">
+                    <button class="seg" data-o="auto">自动</button>
+                    <button class="seg" data-o="portrait">竖屏</button>
+                    <button class="seg" data-o="landscape">横屏</button>
+                  </span>
+                </div>
+              </div>
+
+              <div class="set-sec">屏幕</div>
+              <div class="set-card">
+                <div class="set-row"><span class="set-tx"><b>屏幕常亮</b></span><label class="sw"><input type="checkbox" id="sKeepOn" /><i></i></label></div>
+                <div class="set-row"><span class="set-tx"><b>记录中保持屏幕常亮</b><i>开着屏幕不灭（更费电）；关掉也能连续记录，屏幕按系统时间熄灭</i></span><label class="sw"><input type="checkbox" id="sKeepOnRec" /><i></i></label></div>
+                <div class="set-row"><span class="set-tx"><b>隐藏状态栏</b></span><label class="sw"><input type="checkbox" id="sHideStatus" /><i></i></label></div>
+                <div class="set-row"><span class="set-tx"><b>横屏时自动隐藏状态栏</b></span><label class="sw"><input type="checkbox" id="sHideStatusLand" /><i></i></label></div>
+                <div class="set-row"><span class="set-tx"><b>A 屏纯黑</b><i>仅深色主题生效，OLED 更省电</i></span><label class="sw"><input type="checkbox" id="sAmoled" /><i></i></label></div>
+              </div>
+            </section>
+
+            <!-- ③ 曲线与显示 -->
+            <section class="set-page" data-page="curve">
+              <div class="set-sec">曲线</div>
+              <div class="set-card">
+                <button class="set-row set-link" type="button" data-push="colors">
+                  <span class="set-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3a9 9 0 000 18c1.4 0 2.2-.8 2.2-1.9 0-.9-.6-1.5-.6-2.4 0-1 .8-1.8 1.9-1.8H17a4 4 0 004-4c0-4.4-4-7.9-9-7.9z"/><circle cx="7.8" cy="11" r="1.1"/><circle cx="10.4" cy="7.4" r="1.1"/><circle cx="14.6" cy="7.4" r="1.1"/></svg></span>
+                  <span class="set-tx"><b>曲线颜色</b><i>11 条曲线，逐条调整</i></span>
+                  <svg class="set-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5l7 7-7 7"/></svg>
+                </button>
+                <button class="set-row set-link" type="button" data-push="hold">
+                  <span class="set-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8.4"/><path d="M12 7.5V12l3 2"/></svg></span>
+                  <span class="set-tx"><b>曲线读数停留时间</b></span>
+                  <span class="set-val" id="sumHold">3 秒</span>
+                  <svg class="set-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5l7 7-7 7"/></svg>
+                </button>
+              </div>
+
+              <div class="set-sec">数据</div>
+              <div class="set-card">
+                <button class="set-row set-link" type="button" data-push="offset">
+                  <span class="set-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 18V9M10 18V5M16 18v-6M22 18v-9"/></svg></span>
+                  <span class="set-tx"><b>坐标偏移倍数</b><i>电压 1.05 · 电流 1.10 · 功率 1.15</i></span>
+                  <svg class="set-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5l7 7-7 7"/></svg>
+                </button>
+                <button class="set-row set-link" type="button" data-push="cache">
+                  <span class="set-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><ellipse cx="12" cy="6" rx="7.5" ry="2.8"/><path d="M4.5 6v6c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8V6"/><path d="M4.5 12v6c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8v-6"/></svg></span>
+                  <span class="set-tx"><b>曲线缓存</b><i>修改后曲线数据清空</i></span>
+                  <span class="set-val" id="sumCache">100 MB</span>
+                  <svg class="set-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5l7 7-7 7"/></svg>
+                </button>
+              </div>
+
+              <div class="set-sec">显示</div>
+              <div class="set-card">
+                <div class="set-row"><span class="set-tx"><b>显示网格线</b></span><label class="sw"><input type="checkbox" id="sGrid" /><i></i></label></div>
+                <div class="set-row"><span class="set-tx"><b>功率曲线面积填充</b></span><label class="sw"><input type="checkbox" id="sArea" /><i></i></label></div>
+                <div class="set-row"><span class="set-tx"><b>显示辅助参数曲线</b><i>CC1 / CC2 / D± / 温度等</i></span><label class="sw"><input type="checkbox" id="sShowSmall" /><i></i></label></div>
+              </div>
+            </section>
+
+            <!-- ④ 曲线颜色 -->
+            <section class="set-page" data-page="colors">
+              <div class="set-sec">全部曲线</div>
+              <div class="set-colorgrid" id="colorGrid"></div>
+              <p class="set-foot">点任意一条打开取色面板，点「保存」后生效。</p>
+            </section>
+
+            <!-- ⑤ 坐标偏移 -->
+            <section class="set-page" data-page="offset">
+              <div class="set-sec">曲线上下留白</div>
+              <div class="set-card">
+                <div class="set-row">
+                  <span class="set-tx"><b>电压</b><i>VBUS · 默认 1.05</i></span>
+                  <span class="set-step">
+                    <button type="button" data-adj="v" data-d="-0.05">−</button>
+                    <input id="sOv" value="1.05" inputmode="decimal" />
+                    <button type="button" data-adj="v" data-d="0.05">+</button>
+                  </span>
+                </div>
+                <div class="set-row">
+                  <span class="set-tx"><b>电流</b><i>IBUS · 默认 1.10</i></span>
+                  <span class="set-step">
+                    <button type="button" data-adj="i" data-d="-0.05">−</button>
+                    <input id="sOi" value="1.10" inputmode="decimal" />
+                    <button type="button" data-adj="i" data-d="0.05">+</button>
+                  </span>
+                </div>
+                <div class="set-row">
+                  <span class="set-tx"><b>功率</b><i>PWR · 默认 1.15</i></span>
+                  <span class="set-step">
+                    <button type="button" data-adj="p" data-d="-0.05">−</button>
+                    <input id="sOp" value="1.15" inputmode="decimal" />
+                    <button type="button" data-adj="p" data-d="0.05">+</button>
+                  </span>
+                </div>
+              </div>
+              <p class="set-foot">倍数越大，曲线离绘图区上下边缘越远，改动立即生效。</p>
+            </section>
+
+            <!-- ⑥ 曲线缓存 -->
+            <section class="set-page" data-page="cache">
+              <div class="set-cache">
+                <div class="set-cache-n"><b id="setCacheVal">100</b><span>MB</span></div>
+                <div class="set-cache-h" id="sBufTime">—</div>
+                <input class="set-range" type="range" id="setCacheRange" min="100" max="1000" step="100" value="100" aria-label="曲线缓存大小" />
+                <div class="set-chips" id="setCacheChips">
+                  <button type="button" data-mb="100">100</button>
+                  <button type="button" data-mb="200">200</button>
+                  <button type="button" data-mb="500">500</button>
+                  <button type="button" data-mb="1000">1000</button>
+                </div>
+                <input type="hidden" id="sBufMB" value="100" />
+              </div>
+              <p class="set-foot">修改后曲线数据会清空并立即生效。每点 96 B。</p>
+            </section>
+
+            <!-- ⑦ 读数停留 -->
+            <section class="set-page" data-page="hold">
+              <div class="set-sec">读数浮层停留时长</div>
+              <div class="set-card">
+                <div class="set-row set-holdrow">
+                  <span class="seg-tabs set-hold" id="tipHoldSeg">
+                    <button class="seg" data-h="3000">3 秒</button>
+                    <button class="seg" data-h="5000">5 秒</button>
+                    <button class="seg" data-h="10000">10 秒</button>
+                    <button class="seg" data-h="30000">30 秒</button>
+                    <button class="seg" data-h="0">常驻</button>
+                  </span>
+                </div>
+              </div>
+              <p class="set-foot">「常驻」会一直显示最后一次读数，适合边看边截图。</p>
+            </section>
+
+            <!-- ⑧ 交互 -->
+            <section class="set-page" data-page="interact">
+              <div class="set-sec">交互</div>
+              <div class="set-card">
+                <div class="set-row"><span class="set-tx"><b>左右滑动切换页面</b><i>在实时 / 曲线 / 协议 / 固件间横滑</i></span><label class="sw"><input type="checkbox" id="sSwipeNav" /><i></i></label></div>
+                <div class="set-row"><span class="set-tx"><b>界面动画</b><i>关闭后切页 / 下钻 / 返回都是直接跳转</i></span><label class="sw"><input type="checkbox" id="sMotion" /><i></i></label></div>
+                <div class="set-row"><span class="set-tx"><b>演示模式</b><i>无设备时生成演示数据，与真机数据隔离</i></span><label class="sw"><input type="checkbox" id="sDemo" /><i></i></label></div>
+              </div>
+              <p class="set-foot">返回时从屏幕左边缘往右拖，页面会跟手返回。</p>
+            </section>
+
+            <!-- ⑨ 高级 -->
+            <section class="set-page" data-page="advanced">
+              <div class="set-sec">诊断工具</div>
+              <div class="set-card">
+                <button class="set-row set-link" type="button" data-push="debug">
+                  <span class="set-tx"><b>原始数据 · 协议调试</b><i>字节分析、试读、快照</i></span>
+                  <svg class="set-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5l7 7-7 7"/></svg>
+                </button>
+                <button class="set-row set-link" type="button" data-push="logs">
+                  <span class="set-tx"><b>日志与诊断</b><i>反馈问题时生成一份完整日志</i></span>
+                  <svg class="set-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5l7 7-7 7"/></svg>
+                </button>
+              </div>
+
+              <div class="set-sec">重置</div>
+              <div class="set-card">
+                <button class="set-row set-danger" type="button" id="btnReset">
+                  <span class="set-tx"><b>恢复默认设置</b><i>颜色、曲线、显示设置全部复位</i></span>
+                </button>
+              </div>
+              <p class="set-foot">这两项会打开现有面板；恢复默认需要二次确认。</p>
+            </section>
+
+            <!-- ⑩ 调试面板 -->
+            <section class="set-page" data-page="debug">
+              <!-- BLE_RELEASE_DISABLED_167: restore after hardware validation.
+              <div class="set-sec">蓝牙连接（可选链路）</div>
+              <div class="set-card set-pad">
+                <div class="set-row"><span class="set-tx"><b>链路选择</b><i>自动 = 插着 USB 走 USB、拔线切蓝牙；也可钉死其中一种（切换时界面自动重启）</i></span></div>
+                <span class="seg-tabs" id="linkSeg">
+                  <button class="seg" data-l="auto">自动</button>
+                  <button class="seg" data-l="usb">有线</button>
+                  <button class="seg" data-l="ble">蓝牙</button>
+                </span>
+                <div class="action-bar" style="margin-top:10px">
+                  <button class="btn ghost" id="btnBleScan">扫描</button>
+                  <button class="btn ghost" id="btnBleConnect">连接</button>
+                  <button class="btn ghost" id="btnBleOff">断开</button>
+                </div>
+                <div class="dbg-stat" id="bleStat">—</div>
+                <div id="bleList" style="display:flex;flex-direction:column;gap:6px;margin-top:8px"></div>
+                <p class="hint">自动模式：开机先看 USB，插着就直连；拔线（连续 4～5 秒没有 USB 设备）且之前连过蓝牙模块时，自动切到蓝牙。两条链路跑的是同一套帧和命令，切换只丢中间那几秒。蓝牙用法：模块上电 → 「扫描」→ 点列表里的设备；连上后自动发 INFO/START/1Hz 心跳，与 USB 完全相同。</p>
+              </div>
+              -->
+              <div class="set-sec">原始数据 · 协议调试</div>
+              <div class="set-card set-pad">
+                <div class="card-hd">
+                  <span>原始数据 · 协议调试</span>
+                  <div class="hd-actions">
+                    <button class="icon-btn" id="btnDbgTry">试读</button>
+                    <button class="icon-btn" id="btnDbgReconnect">重连</button>
+                    <button class="icon-btn" id="btnDbgSnap">快照</button>
+                    <button class="icon-btn" id="btnDbgCopy">复制</button>
+                    <button class="icon-btn" id="btnDbgClear">清空</button>
+                  </div>
+                </div>
+                <div class="dbg-stat" id="dbgStat">—</div>
+                <div class="dbg-diag" id="dbgDiag"></div>
+                <div class="dbg-bytes" id="dbgBytes"></div>
+                <p class="hint" id="dbgHint">亮色 = 该字节在变化，暗色 = 恒定。给功率表加上负载后点「快照」，把结果发我即可完成字段解码。</p>
+              </div>
+            </section>
+
+            <!-- ⑪ 日志 -->
+            <section class="set-page" data-page="logs">
+              <div class="set-sec">日志与诊断</div>
+              <div class="set-card set-pad">
+                <textarea id="logBox" class="log-box" readonly placeholder="出问题时点「生成日志」：会收集连接状态、设备信息、错误记录与最近数据帧。复制或分享给开发者即可定位问题（例如某台设备显示无数据）。"></textarea>
+                <div class="action-bar">
+                  <button class="btn ghost" id="btnLogGen">生成日志</button>
+                  <button class="btn ghost" id="btnLogCopy">复制</button>
+                  <button class="btn primary" id="btnLogShare">分享</button>
+                </div>
+              </div>
+            </section>
+
           </div>
         </div>
-        <div class="dbg-stat" id="dbgStat">—</div>
-        <div class="dbg-diag" id="dbgDiag"></div>
-        <div class="dbg-bytes" id="dbgBytes"></div>
-        <p class="hint" id="dbgHint">亮色 = 该字节在变化，暗色 = 恒定。给功率表加上负载后点「快照」，把结果发我即可完成字段解码。</p>
-      </div>
-
-      <!-- 赞赏码（用户 2026-10-13）：暗色主题用暗版、亮色主题用亮版（两张图各自带底色，
-           不能只放一张靠滤镜——图上还有金色横幅，反色会毁掉配色） -->
-      <div class="card reward-card">
-        <div class="card-hd"><span>赞赏码</span></div>
-        <img class="reward-img reward-dark" src="assets/img/reward_dark.jpg" alt="赞赏码（暗色）" />
-        <img class="reward-img reward-light" src="assets/img/reward_light.jpg" alt="赞赏码（亮色）" />
-        <div class="hint">这个工具帮到了你的话，可以请作者喝杯咖啡。完全自愿，不影响任何功能。</div>
-      </div>
-
-      <div class="card">
-        <div class="card-hd"><span>日志与诊断（反馈 bug 用）</span></div>
-        <textarea id="logBox" class="log-box" readonly placeholder="出问题时点「生成日志」：会收集连接状态、设备信息、错误记录与最近数据帧。复制或分享给开发者即可定位问题（例如某台设备显示无数据）。"></textarea>
-        <div class="action-bar">
-          <button class="btn ghost" id="btnLogGen">生成日志</button>
-          <button class="btn ghost" id="btnLogCopy">复制</button>
-          <button class="btn primary" id="btnLogShare">分享</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-hd">
-          <span>关于</span>
-          <div class="hd-actions">
-            <!-- 上位机自身的更新检查（用户 2026-10-13）：源 = 仓库的 Releases 地址 -->
-            <button class="icon-btn" id="btnAppUpdate" title="检查 GitHub 仓库有没有新版本">检查更新</button>
-          </div>
-        </div>
-        <!-- 上位机版本号的唯一来源（顶栏 #tbVer 由 boot() 从这里同步） -->
-        <div class="fw-row"><span>上位机</span><b id="aboutVer">Ryken Mobile</b><span id="appVer" hidden>1.0.0</span></div>
-        <div class="fw-row"><span>最新版本</span><b id="appNew">未检查</b></div>
-        <div class="fw-row"><span>设备型号</span><b id="aboutDevName">—</b></div>
-        <div class="fw-row"><span>设备 SN</span><b id="aboutSn">—</b></div>
-        <div class="fw-row"><span>固件版本</span><b id="aboutFw">—</b></div>
-        <div class="fw-row"><span>USB</span><b id="aboutUsb">—</b></div>
-        <div class="fw-row"><span>适配机型</span><b>RK-X3 / X3 SE / X3 Pro</b></div>
-        <div class="fw-row"><span>作者</span><b>Biu-Bong</b></div>
-        <div class="fw-row"><span>开源仓库</span><a class="jump" href="https://github.com/Biu-Bong/Ryken-Mobile" target="_blank" rel="noopener">github.com/Biu-Bong/Ryken-Mobile</a></div>
-        <button class="btn ghost wide" id="btnReset">恢复默认设置</button>
       </div>
     </section>
 
@@ -434,6 +675,7 @@ window.addEventListener('unhandledrejection', function (e) {
 
   <!-- ═══ 底部导航 ═══ -->
   <nav class="tabbar" id="tabbar">
+    <span class="tab-ind" id="tabInd" aria-hidden="true"></span>
     <button class="tab is-active" data-view="live">
       <svg viewBox="0 0 24 24"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg><span>实时</span>
     </button>

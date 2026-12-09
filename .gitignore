@@ -62,3 +62,8 @@ desktop.ini
 __p.html
 # 临时抽码脚本
 _plan_extract.mjs
+
+# ── 内部记忆目录（.workbuddy/ 挡不住它，必须单列）──
+.workbuddy-ai/
+# ── 进度草稿：含真机 IP / 机型 / 本机网段 ──
+progress.md

@@ -3,6 +3,20 @@
 
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
 
+    <!-- ★ 蓝牙链路（2026-11-12）：可选管道，与 USB 并列；没蓝牙的手机照常只用 USB，
+         所以 required=false —— 否则 Play/安装器会认为不支持无蓝牙机型。 -->
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <!-- Android 11 及以下：老权限模型 -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <!-- Android 12+：扫描/连接分开授予；neverForLocation 声明「扫描结果不用于定位」，
+         省掉定位权限也符合 Google 的蓝牙扫描政策 -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- Android 11 及以下扫描 BLE 必须带定位权限（系统硬性要求），新版不再需要 -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+
     <!-- ★ 出网权限：fetchTextAsync（检查更新）是第一个真实网络调用。
        以前没声明 —— WebView 页面走 shouldInterceptRequest 拦本地 assets、
        USB 走原生 socket，全都绕开了 INTERNET 权限，所以一直没暴露（beta22 实锤）。 -->
@@ -14,15 +28,24 @@
          实测即便授予"所有文件访问权限"，U 盘升级仍会弹 SAF 授权 → 该权限无用，撤回申请。
          U 盘刷写统一走 SAF（ACTION_OPEN_DOCUMENT_TREE），用户授权一次即可。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 兜底类型：Android 14+ 要求 startForeground 必须带类型；connectedDevice 要求「此刻已持有
+         USB 授权」，而服务是在 onCreate 里就起的（那时还没授权）→ 一加 Android 16 上直接抛
+         SecurityException，服务自杀。dataSync 没有这个前置条件，用它在拿不到 USB 授权时顶上。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- ★ 2026-10-24 撤掉 POST_NOTIFICATIONS（用户：别挂没用的通知）：
+         前台服务仍在「记录中」按需启动、进程优先级照样提升，但 Android 13+ 上那条通知会被
+         系统静默 —— 通知栏干净。代价是 App 在后台采集时没有任何可见提示（静默采集）。 -->
+    <!-- WAKE_LOCK 只给「U 盘刷写期间」用（RykenBridge.wakeLockAcquire，5 分钟上限），
+         以及「记录期间的 CPU 唤醒锁」（KeepAliveService，只在记录中持有）。
+         ★ 2026-10-24 起不再有常驻唤醒锁：ColorOS 冻的是整个进程，唤醒锁挡不住，白烧电。
+         同时撤掉了 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS（引导关电池优化，实测放行也照冻）。 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
-        android:label="Ryken Mobile"
+        android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
-        android:roundIcon="@mipmap/ic_launcher"
-        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@style/Theme.Ryken"
         android:hardwareAccelerated="true"
         android:usesCleartextTraffic="true"
         android:supportsRtl="false">
@@ -51,6 +74,6 @@
         <service
             android:name=".KeepAliveService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice" />
+            android:foregroundServiceType="connectedDevice|dataSync" />
     </application>
 </manifest>

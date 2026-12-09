@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-SN = '192.168.0.120:5555'
+SN = '192.168.1.100:5555'
 
 
 def sh(cmd, timeout=25):

@@ -4,8 +4,10 @@
 import { SERIES, SERIES_BY_ID, DataStore, BridgeSource, AndroidSource, Recorder } from './transport.js';
 import { makeDemoEngine } from './demo.js';
 import { Chart, fmtTime } from './chart.js';
+import { buildExportImage, rangeText } from './export-image.js';
 import { decodeFrame, resetAccum, analyseFrames, resetProtoState,
          decodeProtocolFrame, CMD } from './ryken-protocol.js';
+import { openColorPicker } from './color-picker.js';
 
 /* ── 桥接地址：PC 端跑 bridge.py 后，手机访问同一 WiFi 下该地址 ── */
 const BRIDGE_URL = (() => {
@@ -20,11 +22,34 @@ const $  = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
 /* 版本号以原生 gradle versionName 为准（beta22 实锤：硬编码字符串忘改，界面与 APK 版本漂移）。
-   HTML 里的硬编码仅作浏览器/无桥环境兜底。 */
+   HTML 里的硬编码仅作浏览器/无桥环境兜底。
+   ── 版本模型（用户 2026-10-22）──
+   versionName = 发行版本号（1.1.0）+ buildType 后缀（debug / 无）
+   versionCode = 构建号（每构建一次 +1）
+   界面显示：V1.1.0(111) debug  /  V1.1.0(111) release
+   #appVer 必须保持「纯版本」文本：检查更新拿它做兜底比较（verCmp）。 */
+function verBase(v) {
+  return String(v || '').trim().replace(/^v/i, '').split('-')[0];
+}
+function verLong(v, code) {
+  const s = String(v || '').trim().replace(/^v/i, '');
+  if (!s) return '';
+  const i = s.indexOf('-');
+  const base = i >= 0 ? s.slice(0, i) : s;
+  const tag = i >= 0 ? s.slice(i + 1) : 'release';   // 没后缀 = release 包
+  return 'V' + base + (code ? `(${code})` : '') + ' ' + tag;
+}
 (() => {
-  const v = window.Ryken && window.Ryken.version && window.Ryken.version();
+  const R = window.Ryken;
+  const v = R && R.version && R.version();
   if (!v) return;
-  const tb = $('#tbVer');  if (tb) tb.textContent = 'v' + v;
+  const code = (R.versionCode && R.versionCode()) || 0;
+  window.__appBuild = code;
+  window.__appVerLong = verLong(v, code);
+  /* 顶栏只显示发行版本号 v1.1.0 —— 构建号在「关于 → 版本与更新」里看，
+     顶栏四格本来就窄，塞 (114) 会把型号/SN 那几格挤掉（用户 2026-10-22） */
+  window.__tbVer = 'v' + verBase(v);
+  const tb = $('#tbVer');  if (tb) tb.textContent = window.__tbVer;
   const ab = $('#appVer'); if (ab) ab.textContent = 'v' + v;
 })();
 
@@ -37,8 +62,50 @@ let connected = false;
    ⚠ 不是抓包到的 latest.json —— 那是 PC 上位机（Tauri）的自更新清单，
    version 字段是 PC 软件版本（0.4.1），与固件版本是两码事，别混用。 */
 const OFFICIAL_FW_URL = 'https://ryken.cn/col.jsp?id=121';
-/* 永硕云盘源：社区固件分发空间（伪RYKEN），原生 ysListAsync 走 JWT 会话列文件 */
-const YS_FW_URL = 'https://ryken.ys168.com/';
+/* 镜像盘源：社区固件分发空间，原生 ysListAsync 走 JWT 会话列文件 */
+const YS_FW_URL = 'https://ryken.ysepan.com/';
+
+/* ══════════ 永硕直链健康检查（2026-12-09 补） ══════════
+   永硕改版后，老版直链 https://ys-<fwq>.ysepan.com/wap/<目录>/<文件>/<名>/<名>
+   的 /wap/ 路由已被整条移除，实测全 404：
+     ys-ryken.ysepan.com/wap/        -> 404
+     ys-c6.ysepan.com/wap/           -> 404
+     ys-c6.ysepan.com/wap/a/b/c/d    -> 404
+   域名本身活着（和空间同 IP），死的是路径。
+   固件 ysList 拼出来的正是这个格式，所以「点最新版本」必然白页。
+   这里做两道防线：拼出来先验格式，格式是死的直接丢弃，让上层回落到空间首页。 */
+const YS_DEAD_LINK_RE = /^https?:\/\/ys-[a-z0-9-]+\.ysepan\.com\/wap\//i;
+/* 活链接白名单：空间首页 / 新式 /old 兼容版 / 官方 fwq 子域首页 */
+const YS_ALIVE_RE = /^https?:\/\/(?:[a-z0-9-]+\.)?(?:ysepan|ys168)\.com(?:\/|$)/i;
+
+function ysDeadLink(url) {
+  const u = String(url || '').trim();
+  if (!u) return true;
+  if (YS_DEAD_LINK_RE.test(u)) return true;          // 老 /wap/ 直链，必死
+  if (/\/wap(?:\/|$)/i.test(u)) return true;        // 任何 /wap/ 路径，必死
+  return false;
+}
+
+/* 兜底：跳不动的时候把地址塞进剪贴板，至少让用户能自己粘 */
+function ysFallbackCopy(url, tip) {
+  const u = String(url || '').trim() || YS_FW_URL;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(u).catch(() => {});
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = u;
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta);
+    }
+    toast((tip || '链接已复制') + '：' + u, 3200);
+  } catch (e) {
+    toast('请手动打开：' + u, 4000);
+  }
+}
 
 /* ══════════ 设置（持久化） ══════════
    ⚠ 原则（用户 2026-10-10 明确）：**所有设置都要记住上次的值**。
@@ -77,13 +144,19 @@ const DEF = {
                                           //   默认开：数据完整性优先；不想用可在设置里关（关了会告警提示丢了多少）
   amoled: false,                          // 暗色模式下用 A 屏纯黑主题
   swipeNav: false,                        // 左右滑动切换页面（默认关：防误触，用户 2026-10-11）
+  motion: true,                           // 界面动画（设置页切页/下钻/返回 + Tab 滑动；关掉全部直跳）
   tipHold: 3000,                          // 曲线读数浮层停留时长 ms（0 = 一直显示；默认 3 秒，用户 2026-10-11）
   demo: false,                            // 演示模式（无设备时显示演示数据，Beta19）
+  /* 链路选择（2026-11-12）：usb = 原 USB HID（默认，行为与旧版完全一致）
+     ble = 蓝牙模块（BLE GATT / 经典 SPP）。两者共用同一套帧协议与解码。 */
+  link: 'usb',    // BLE_RELEASE_DISABLED_167: release uses USB only
   updateSrc: 'official',                  // 固件更新源模式：official=官网 | ys=永硕云盘 | custom=自定义
   updateUrl: '',                          // 自定义更新源（updateSrc=custom 时用；任意含版本号的页面 / 直链 txt）
   bufMB: 100,                             // 曲线缓存大小 MB（对标官方上位机：100–1000M，默认 100M ≈ 50SPS 下 6 小时）
 };
 let cfg = load();
+/* 界面动画总开关：关掉后 CSS 过渡/动画全部失效，JS 里也直接落位（见 data-motion-off） */
+try { document.documentElement.toggleAttribute('data-motion-off', cfg.motion === false); } catch {}
 /* 曲线缓存容量（MB → 点数，每点 Float64×12 = 96B：100MB ≈ 109 万点）。
    store 在 cfg 之前创建（默认 20 万点），这里按配置重设；分配失败回落 20 万点默认值。 */
 function bufPoints(mb) { return Math.max(10000, Math.floor(mb * 1048576 / 96)); }
@@ -179,6 +252,18 @@ function load() {
     c.cfgV = 14;
     try { localStorage.setItem('ryken.cfg', JSON.stringify(c)); } catch {}
   }
+  /* cfgV<15：链路从「USB/蓝牙二选一」改成三态，默认「自动：有线优先」（用户 2026-11-12）——
+     以前打开蓝牙开关的人会被这一步带回自动：插线走线、拔线走蓝牙，不用再手动切。 */
+  if (!(raw.cfgV >= 15)) {
+    c.link = 'auto';
+    c.cfgV = 15;
+    try { localStorage.setItem('ryken.cfg', JSON.stringify(c)); } catch {}
+  }
+  // BLE_RELEASE_DISABLED_167: ignore old auto/BLE preferences without resetting other settings.
+  if (c.link !== 'usb') {
+    c.link = 'usb';
+    try { localStorage.setItem('ryken.cfg', JSON.stringify(c)); } catch {}
+  }
   return c;
 }
 function save() { try { localStorage.setItem('ryken.cfg', JSON.stringify(cfg)); } catch {} }
@@ -198,16 +283,19 @@ function toast(msg, ms = 1800) {
 let activeView = 'live';
 /* 切页只有这一条路：底部标签栏、顶栏「固件号」跳转都走它，避免两处各写一遍 */
 function switchView(v, dir) {
+  const prevView = activeView;
   activeView = v;
+  document.body.classList.toggle('view-set', v === 'set');
+  if (v === 'set') setOnEnter(prevView);
+  else if (prevView === 'set') setOnLeave();
   document.getElementById('app')?.setAttribute('data-v', v);   // CSS 按页分支（曲线页横屏隐藏顶栏）
   $$('.tab').forEach(x => x.classList.toggle('is-active', x.dataset.view === v));
   $$('.view').forEach(x => {
     const on = x.id === 'view-' + v;
     x.classList.toggle('is-active', on);
-    if (on && dir) {   // 横滑切换：按滑动方向滑入
+    if (on) {          // 横滑切换：按滑动方向滑入；没方向时清掉旧类，避免下次复用旧方向
       x.classList.remove('slide-next', 'slide-prev');
-      void x.offsetWidth;
-      x.classList.add(dir);
+      if (dir) { void x.offsetWidth; x.classList.add(dir); }
     }
   });
   /* 切到曲线页：**复位「自由查看」回自动模式，但记住你选的是跟随还是缩放**（用户 2026-10-11）。
@@ -228,8 +316,40 @@ function switchView(v, dir) {
   /* 切页收起曲线读数浮层 —— 选「一直显示」时尤其必要，否则切回来还挂着上一次的读数 */
   liveChart._clearHover(); bigChart._clearHover();
   const vs = $('#views'); if (vs) vs.scrollTop = 0;
+  syncTabInd();
 }
-$$('.tab').forEach(t => t.addEventListener('click', () => switchView(t.dataset.view)));
+/* 底栏切换：按左右顺序给方向，页面横向滑入（不再硬切） */
+$$('.tab').forEach(t => t.addEventListener('click', () => {
+  const v = t.dataset.view;
+  if (v === activeView) {
+    if (v === 'set') setResetToAbout();   // 已在设置页：回到默认「关于」
+    return;
+  }
+  const order = ['live', 'chart', 'pd', 'fw', 'set'];
+  switchView(v, order.indexOf(v) > order.indexOf(activeView) ? 'slide-next' : 'slide-prev');
+}));
+
+/* 底栏滑块：跟着当前 tab 平移，并铺满该 tab 的可用区
+   ★ 2026-10-24（用户：选中 tab 的蓝色底只有中间一小条）：原来宽度是
+   `Math.min(50, Math.max(38, width*0.62))` —— 5 个 tab 时每个约 78px，算出来 48px
+   再被 50px 上限卡住，蓝底只盖住 62%，两侧各空 15px；高度又写死 28px，比
+   图标+文字的实际内容（约 34px）还矮，看着像没对齐。现在左右各留 5px、上下各留 4px，
+   纵向居中跟着 tab 高度自适应，圆角走胶囊。 */
+function syncTabInd() {
+  const bar = $('#tabbar'), ind = $('#tabInd');
+  if (!bar || !ind) return;
+  const act = $('.tab.is-active', bar);
+  if (!act) return;
+  const br = bar.getBoundingClientRect(), ar = act.getBoundingClientRect();
+  const w = Math.max(38, ar.width - 10);
+  const h = Math.max(24, Math.min(ar.height - 8, 46));
+  ind.style.width = w + 'px';
+  ind.style.height = h + 'px';
+  ind.style.top = Math.round(ar.top - br.top + (ar.height - h) / 2) + 'px';
+  ind.style.transform = `translateX(${Math.round(ar.left - br.left + (ar.width - w) / 2)}px)`;
+}
+window.addEventListener('resize', syncTabInd);
+syncTabInd();
 
 /* ══════════ 横滑切换页签（Beta 15）══════════
    水平快速滑动 → 切到上/下一个 TAB，全局生效（用户 2026-10-10：不需避开图表和输入框——
@@ -573,20 +693,65 @@ function buildChips() {
   }));
 }
 
-/* ══════════ 颜色设置 ══════════ */
+/* ══════════ 颜色设置 ══════════
+   2026-10-19：原生 <input type="color"> 换成自绘取色抽屉（color-picker.js）。
+   原因：WebView 里它弹系统 Material 对话框，跟本 App 的深色卡片完全两个世界，
+   而且只有 8 个固定色。现在支持标准色板 / HSV 色盘 / RGB 三档，选色即生效。 */
+function colorLabel(se) {
+  return ['vbus', 'ibus', 'pwr'].includes(se.id) ? `${se.name} ${se.code}` : se.name;
+}
+/* 拖动取色时的高频路径：只改颜色，不重建 series 数组 / chips DOM。
+   chart 里 colors 引用的就是 cfg.colors 同一个对象，改字段即生效。 */
+function applyColorsLive() {
+  for (const c of [liveChart, bigChart]) { c.setColors(cfg.colors); c.refreshTip(); }
+  liveChart.draw(); bigChart.draw();
+  $$('#seriesChips .c').forEach(b => { b.style.color = cfg.colors[b.dataset.id]; });
+}
+/* 大数字卡（VBUS/IBUS/PWR）与副参数行取的是 :root 上的 --c-* 变量，
+   光改 cfg.colors 不会动它们 —— 之前用户只看到曲线变色就是这个原因（2026-10-19）。
+   buildColors() 时整体同步一次，单条改色时只写对应那一个变量。 */
+function syncSeriesColorVars() {
+  const root = document.documentElement.style;
+  for (const s of SERIES) root.setProperty('--c-' + s.id, cfg.colors[s.id] || s.color);
+}
 function buildColors() {
   const box = $('#colorGrid');
+  syncSeriesColorVars();
   box.innerHTML = SERIES.map(s => {
-    const label = ['vbus', 'ibus', 'pwr'].includes(s.id) ? `${s.name} ${s.code}` : s.name;
+    const c = cfg.colors[s.id] || s.color;
     return `
-    <label class="color-item">
-      <input type="color" data-id="${s.id}" value="${cfg.colors[s.id]}" />
-      <span>${label}</span>
-    </label>`;
+    <button class="color-item" type="button" data-id="${s.id}" style="--c:${c}">
+      <span class="ci-dot"></span>
+      <span class="ci-txt"><b>${colorLabel(s)}</b><i>${c.toUpperCase()}</i></span>
+    </button>`;
   }).join('');
-  $$('input[type=color]', box).forEach(inp => inp.addEventListener('input', () => {
-    cfg.colors[inp.dataset.id] = inp.value;
-    save(); applyChartCfg(); buildChips(); liveChart.draw(); bigChart.draw();
+  $$('.color-item', box).forEach(btn => btn.addEventListener('click', () => {
+    const id = btn.dataset.id;
+    const se = SERIES_BY_ID[id];
+    const hexEl = btn.querySelector('.ci-txt i');
+    openColorPicker({
+      title: colorLabel(se),
+      color: cfg.colors[id],
+      fallback: DEF.colors[id],
+      /* 标准色 →「曲线系列」一组：当前 11 条曲线的颜色，方便互相对照 */
+      series: SERIES.map(x => ({ name: colorLabel(x), color: cfg.colors[x.id] })),
+      /* 选色过程中只做预览（不落盘）；点「保存」才写 localStorage。
+         取消时 color-picker 会用打开时的颜色再回调一次 onInput，这里自然回滚。 */
+      onInput: (hex) => {
+        cfg.colors[id] = hex;
+        document.documentElement.style.setProperty('--c-' + id, hex);
+        btn.style.setProperty('--c', hex);
+        if (hexEl) hexEl.textContent = hex.toUpperCase();
+        applyColorsLive();
+      },
+      onClose: (hex, committed) => {
+        cfg.colors[id] = hex;
+        document.documentElement.style.setProperty('--c-' + id, hex);
+        if (hexEl) hexEl.textContent = hex.toUpperCase();
+        if (committed) save();
+        applyColorsLive();
+      },
+    });
   }));
 }
 
@@ -655,15 +820,41 @@ function setRecording(on) {
       window.Ryken.setKeepScreenOn(on ? (cfg.keepOnRec !== false || !!cfg.keepOn) : !!cfg.keepOn);
     }
   } catch {}
+  /* 告诉原生「现在在记录」：后台看门狗只在这时自救（静默 15s 就重连，别等回到前台）；
+     同时决定要不要持「记录期间的 CPU 唤醒锁」。
+     ⚠ 判据是 `source.demo` 而不是 cfg.demo：演示开关开着但真机接管（_realTakeover）时，
+     数据是真机来的，锁必须持；只有演示引擎真的在跑（不读 USB）才不持。 */
+  try {
+    if (window.Ryken && window.Ryken.setRecording) {
+      window.Ryken.setRecording(on && !(source && source.demo));
+    }
+  } catch {}
   if (on) { _recWallStart = Date.now(); _recGapWarned = 0; }
 }
 
 /* 记录连续性监测（发版前新增 2026-10-13）：
    息屏/后台时 JS 泵被节流，原生队列（qMax=60000 ≈ 8 分钟）之外的部分会丢。
-   这里对比「墙钟流逝」与「数据流逝」，缺口 >3 秒即提示用户丢了多少 —— 静默丢数据最致命。 */
+   这里对比「墙钟流逝」与「数据流逝」，缺口 >3 秒即提示用户丢了多少 —— 静默丢数据最致命。
+   ★ 2026-10-24 保活退回普通后台后，中断不再被「强保活」掩盖，提示措辞按常亮开关分两种：
+   关着常亮 → 引导开启；开着常亮还断 → 说明被系统冻结了，只能如实告知。 */
 let _recWallStart = 0, _recGapWarned = 0;
 function checkRecGap() {
   if (!running || !store.size || !_recWallStart) return;
+  /* 演示模式的帧是模拟生成的，时间轴口径与墙钟不必一致 —— 拿它算缺口纯属误报 */
+  if (source && source.demo) return;
+  /* ★ 原生队列还有积压 → 后台期间的数据没丢，只是 JS 泵还没拉走（2026-10-24 实测误报）：
+     回前台瞬间，200ms 的检查定时器先醒，而 50ms 的 pump 还没跑，store 尾部还是进后台时的
+     时间戳 → 算出来的缺口等于整个后台时长 → 立刻弹「记录中断过」，可曲线其实是连的。
+     队列非空就先不判，等泵把积压拉完再看 —— 那时候还缺才是真缺。
+     ⚠ 必须走 queuedFrames() 这个轻量接口：status() 每次要序列化 diag/sysEvents/frameTimeline，
+     200ms 一次的代价太大（本函数就是 200ms 定时器调的）。 */
+  let queued = 0;
+  try { queued = (window.Ryken && window.Ryken.queuedFrames) ? window.Ryken.queuedFrames() : 0; } catch {}
+  if (queued > 0) return;
+  /* 环形缓冲写满后最旧的样本被覆盖，`首尾差` 不再等于「本次会话已记录时长」——
+     此时 gap 会随着墙钟一路虚涨，每 3 秒弹一次提示（原有隐患，2026-10-24 审核发现）。
+     满了就不做这个判断：能看出来的只有「最近这段时间没进数据」，交给其它诊断手段。 */
+  if (store.size >= store.capacity) return;
   const n = store.size;
   const dataMs = store.at(n - 1, 't') - store.at(0, 't');
   const wallMs = Date.now() - _recWallStart;
@@ -671,7 +862,9 @@ function checkRecGap() {
   if (gap > 3000 && gap > _recGapWarned + 3000) {
     _recGapWarned = gap;
     const sec = Math.round(gap / 1000);
-    toast(`⚠ 记录中断过：息屏/后台期间丢了约 ${sec} 秒数据（设置里可开「记录中保持屏幕常亮」避免）`, 6000);
+    /* 提示别给无效建议（2026-10-24）：记录期间已持有 CPU 唤醒锁，屏幕常亮不再是「唯一手段」，
+       真断只可能是系统冻结进程或 USB 断流 —— 指向诊断页才是有用的。 */
+    toast(`⚠ 记录中断过：丢了约 ${sec} 秒数据（后台被系统冻结或 USB 断流，详见「日志与诊断」）`, 6000);
     appLog(`记录缺口: 墙钟 ${Math.round(wallMs / 1000)}s vs 数据 ${Math.round(dataMs / 1000)}s，丢约 ${sec}s（息屏节流）`);
   }
 }
@@ -699,6 +892,11 @@ function clearSessionData({ protocol = false } = {}) {
   if (recorder) recorder.clear();
   resetAccum();
   if (source) { source.live = null; source.resetTimeline(); }
+  /* ★ 2026-10-24 审核修复：清空 store 必须同时重置缺口检测的时间基准。
+     否则「记录中按清零」时 dataMs 归零而 wallMs 照走 → checkRecGap 立刻误报
+     「记录中断过：丢了 N 分钟」，更糟的是 _recGapWarned 被抬到那个高度，
+     本次会话后续的真缺口永远满足不了 gap > _recGapWarned + 3000 → 检测彻底失效。 */
+  if (running) { _recWallStart = Date.now(); _recGapWarned = 0; }
   lastRead = null;
   readoutsBlank = false;                 // 强制重走一次置空（否则被幂等守卫挡住）
   clearReadouts();
@@ -978,18 +1176,20 @@ function applySettingsToDOM() {
   sw('#pdMask',    cfg.pdMask);
   sw('#sArea',     cfg.area);
   sw('#sGrid',     cfg.grid);
+  sw('#sShowSmall', cfg.showSmall);
   sw('#sHideStatus', cfg.hideStatus);
   sw('#sHideStatusLand', cfg.hideStatusLand);
   sw('#sKeepOn', cfg.keepOn);
   sw('#sKeepOnRec', cfg.keepOnRec !== false);
   sw('#sAmoled', cfg.amoled);
   sw('#sSwipeNav', cfg.swipeNav);
+  sw('#sMotion', cfg.motion !== false);
   sw('#sDemo', cfg.demo);
   syncTipHoldSeg();
   val('#fTrigVal', cfg.trigVal);
   val('#fDur',     cfg.dur);
   val('#sOv', cfg.offset.v); val('#sOi', cfg.offset.i); val('#sOp', cfg.offset.p);
-  val('#fwUrl', FW_SRC_URLS[cfg.updateSrc] || (cfg.updateUrl || ''));
+  val('#fwUrl', FW_SRC_LABEL[cfg.updateSrc] || (cfg.updateUrl || ''));
   $('#fwUrl').readOnly = !!FW_SRC_URLS[cfg.updateSrc];
   $$('#fwSrcSeg .seg').forEach(b => b.classList.toggle('is-active', b.dataset.val === (cfg.updateSrc || 'official')));
   $$('#fTrigBase .seg').forEach(b => b.classList.toggle('is-active', b.dataset.val === cfg.trigBase));
@@ -998,6 +1198,7 @@ function applySettingsToDOM() {
   val('#sBufMB', cfg.bufMB);
   $('#sBufTime').textContent = bufTimeText();
   applyChartMode(cfg.chartMode || 'curve');
+  updateSetSummaries();
 }
 
 /* ══════════ 状态栏隐藏：手动开关 + 横屏自动 ══════════ */
@@ -1063,10 +1264,90 @@ $('#sKeepOnRec').addEventListener('change', e => {
   cfg.keepOnRec = e.target.checked; save();
   /* 记录中改动立刻生效（不用等下一次开始记录） */
   if (running) setRecording(true);
+  updateSetSummaries();
 });
 $('#sAmoled').addEventListener('change', e => { cfg.amoled = e.target.checked; save(); applyTheme(); });
-$('#sSwipeNav').addEventListener('change', e => { cfg.swipeNav = e.target.checked; save(); });
-$('#sDemo').addEventListener('change', e => { cfg.demo = e.target.checked; save(); applyDemoMode(); });
+$('#sSwipeNav').addEventListener('change', e => { cfg.swipeNav = e.target.checked; save(); updateSetSummaries(); });
+$('#sMotion').addEventListener('change', e => {
+  cfg.motion = e.target.checked; save();
+  document.documentElement.toggleAttribute('data-motion-off', cfg.motion === false);
+  updateSetSummaries();
+});
+$('#sDemo').addEventListener('change', e => { cfg.demo = e.target.checked; save(); applyDemoMode(); updateSetSummaries(); });
+
+// BLE_RELEASE_DISABLED_167: retained for device testing.
+// /* ══════════ 蓝牙连接（2026-11-12）══════════
+//    只有原生注入了 window.RykenBle 才装配这一块（桌面浏览器 / 旧版 APK 自动跳过）。
+//    链路切换需要重新 boot，所以改完开关直接重载页面 —— 比热切状态机可靠。 */
+// function bleUiTick() {
+//   const B = window.RykenBle;
+//   const el = $('#bleStat');
+//   if (!B || !el) return;
+//   let st = {};
+//   try { st = JSON.parse(B.status() || '{}'); } catch {}
+//   const link = st.link === 'spp' ? '经典串口' : (st.link === 'ble' ? 'BLE' : '未连');
+//   const state = st.connected ? '已连接'
+//     : (st.perm === false ? '待授权' : (st.btOn === false ? '蓝牙未开' : '未连接'));
+//   el.textContent = `${link}｜${state}` + (st.streaming ? '｜收流中' : '')
+//     + (st.connected ? `｜MTU ${st.mtu}｜${Math.round(st.fps || 0)}fps｜帧 ${st.frames || 0}` : '')
+//     + (st.crcBad ? `｜坏CRC ${st.crcBad}` : '')
+//     + (st.crcMode === 'lenient' ? '｜宽松校验' : '')
+//     + (st.resync ? `｜重同步 ${st.resync}` : '')
+//     + (st.addr ? `｜${st.name || ''} ${st.addr}` : '')
+//     + (st.error ? `｜${st.error}` : '');
+//   const list = $('#bleList');
+//   if (list) {
+//     const arr = st.found || [];
+//     list.innerHTML = arr.length
+//       ? arr.map(d => `<button class="btn ghost" data-addr="${d.addr}" style="justify-content:space-between">`
+//         + `<span>${d.likely ? '★ ' : ''}${d.name || '(未命名)'}</span>`
+//         + `<span style="opacity:.6;font-size:.85em">${d.addr} · ${d.rssi}dBm</span></button>`).join('')
+//       : '<div class="hint">点「扫描」找蓝牙模块（模块需先上电）</div>';
+//   }
+// }
+
+// (function wireBle() {
+//   if (!window.RykenBle) return;
+//   const seg = $('#linkSeg');
+//   if (seg) {
+//     const paint = () => $$('#linkSeg .seg').forEach(b => b.classList.toggle('is-active', b.dataset.l === (cfg.link || 'auto')));
+//     paint();
+//     seg.addEventListener('click', e => {
+//       const b = e.target.closest('.seg');
+//       if (!b || b.dataset.l === cfg.link) return;
+//       cfg.link = b.dataset.l;
+//       save(); paint();
+//       toast(cfg.link === 'auto' ? '已切到自动链路，界面重启中…'
+//         : (cfg.link === 'ble' ? '已钉死蓝牙链路，界面重启中…' : '已钉死 USB 链路，界面重启中…'), 2000);
+//       setTimeout(() => location.reload(), 420);
+//     });
+//   }
+//   $('#btnBleScan')?.addEventListener('click', () => {
+//     if (!window.RykenBle.ensurePerms()) toast('请允许蓝牙权限后重试', 2600);
+//     window.RykenBle.startScan(12000);
+//     toast('正在扫描蓝牙设备…', 2000);
+//     setTimeout(bleUiTick, 600);
+//   });
+//   $('#btnBleConnect')?.addEventListener('click', () => {
+//     window.RykenBle.ensurePerms();
+//     const ok = window.RykenBle.connect('', 'auto');
+//     toast(ok ? '正在连接功率表…' : '连接未发起（看状态行原因）', 2600);
+//   });
+//   $('#btnBleOff')?.addEventListener('click', () => {
+//     window.RykenBle.disconnect();
+//     toast('已断开蓝牙链路', 2000);
+//     bleUiTick();
+//   });
+//   $('#bleList')?.addEventListener('click', e => {
+//     const b = e.target.closest('[data-addr]');
+//     if (!b) return;
+//     window.RykenBle.ensurePerms();
+//     window.RykenBle.connect(b.dataset.addr, 'auto');
+//     toast('正在连接…', 2000);
+//   });
+//   setInterval(bleUiTick, 1200);
+//   bleUiTick();
+// })();
 /* 曲线读数停留时间：3/5/10/30 秒 / 常驻（data-h="0" = 不自动收起）。
    用分段按钮而不是原生 select —— WebView 里的 select 是系统控件，样式不受控。 */
 function syncTipHoldSeg() {
@@ -1075,8 +1356,656 @@ function syncTipHoldSeg() {
 }
 $$('#tipHoldSeg .seg').forEach(b => b.addEventListener('click', () => {
   cfg.tipHold = +b.dataset.h;
-  save(); applyChartCfg(); syncTipHoldSeg();
+  save(); applyChartCfg(); syncTipHoldSeg(); updateSetSummaries();
 }));
+
+
+/* ══════════ 设置页：分层导航（竖屏下钻 / 横屏双栏） ══════════
+   竖屏：首页 5 个大项（关于是页内默认展开的内联块）→ 其余 4 项点进去是下一级
+   横屏/宽屏：左栏当前层级菜单 + 右栏内容；左栏选「关于」时右栏只显示关于内容
+   页面栈与 history 同步：push 时压一层，返回键走 popstate。
+   history 的 setDepth：0 = 不在设置页，1 = 首页，2 = 分类页，3 = 叶子页。 */
+const SET_TITLES = {
+  root: '设置', appearance: '外观与屏幕', curve: '曲线与显示', colors: '曲线颜色',
+  offset: '坐标偏移倍数', cache: '曲线缓存', hold: '读数停留时间', interact: '交互',
+  advanced: '高级', debug: '原始数据 · 协议调试', logs: '日志与诊断', about: '关于',
+};
+const SET_CHILDREN = {
+  curve: [
+    { id: 'colors', name: '曲线颜色' },
+    { id: 'hold', name: '读数停留时间' },
+    { id: 'offset', name: '坐标偏移倍数' },
+    { id: 'cache', name: '曲线缓存' },
+  ],
+  advanced: [
+    { id: 'debug', name: '原始数据 · 协议调试' },
+    { id: 'logs', name: '日志与诊断' },
+  ],
+};
+let setStack = ['root'];
+
+function isSetWide() {
+  try { return matchMedia('(orientation: landscape), (min-width: 900px)').matches; } catch { return false; }
+}
+function setPageEl(id) {
+  /* 「关于」不再是一个独立页面：内容内联在 root 里，横屏时也用 root 页承载 */
+  if (id === 'about') return $('#setPages .set-page[data-page="root"]');
+  return $(`#setPages .set-page[data-page="${id}"]`);
+}
+function setTop() { return setStack[setStack.length - 1]; }
+function setDepth() { return setStack.length; }
+
+/* 关于块展开 / 折叠（竖屏）。宽屏恒展开，只切 .focus-about 让右栏只留内容。 */
+function setAboutOpen(open) {
+  const box = $('#setAbout'), row = $('#setPages .set-cat[data-cat="about"]');
+  if (box) box.classList.toggle('is-open', !!open);
+  if (row) {
+    row.classList.toggle('is-open', !!open);
+    row.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+}
+function toggleSetAbout() {
+  const box = $('#setAbout');
+  if (!box) return;
+  setAboutOpen(!box.classList.contains('is-open'));
+}
+
+function syncSetCacheUI() {
+  const mb = cfg.bufMB;
+  const v = $('#setCacheVal'); if (v) v.textContent = mb;
+  const r = $('#setCacheRange'); if (r) r.value = mb;
+  $$('#setCacheChips button').forEach(b => b.classList.toggle('is-on', +b.dataset.mb === mb));
+  const s = $('#sumCache'); if (s) s.textContent = mb + ' MB';
+  const t = $('#sBufTime'); if (t) t.textContent = bufTimeText();
+}
+
+function updateSetSummaries() {
+  const theme = { dark: '深色', light: '浅色', auto: '跟随系统' }[cfg.theme] || '跟随系统';
+  const ori = { auto: '自动', portrait: '竖屏', landscape: '横屏' }[cfg.orientation] || '自动';
+  const a = $('#sumAppearance');
+  if (a) a.textContent = `${theme} · ${ori}${cfg.keepOnRec !== false ? ' · 记录常亮' : ''}`;
+  const c = $('#sumCurve');
+  if (c) c.textContent = `11 条曲线 · 缓存 ${cfg.bufMB} MB`;
+  const i = $('#sumInteract');
+  if (i) i.textContent = `${cfg.swipeNav ? '滑动切换' : '点按切换'} · ${cfg.motion !== false ? '动画开' : '动画关'} · ${cfg.demo ? '演示中' : '演示模式'}`;
+  const h = ({ 3000: '3 秒', 5000: '5 秒', 10000: '10 秒', 30000: '30 秒', 0: '常驻' })[cfg.tipHold] ?? '3 秒';
+  const sh = $('#sumHold'); if (sh) sh.textContent = h;
+  syncSetCacheUI();
+}
+
+function buildSetNavRoot() {
+  const root = $('#setPages [data-page="root"]');
+  const nav = $('#setNavRoot');
+  if (!root || !nav) return;
+  /* 右侧原来还渲染一个「分类下有幾项」的数字（手写死在 HTML 的 .set-cat-n），
+     增减设置项时不会同步、只会误导，2026-10-24 用户点名删掉。 */
+  nav.innerHTML = $$('.set-cat', root).map(c => `
+    <button class="set-nrow" type="button" data-cat="${c.dataset.cat}">
+      <span class="set-nic">${c.querySelector('.set-cat-ic')?.innerHTML || ''}</span>
+      <span class="set-nrow-t">${c.querySelector('.set-cat-tx b')?.textContent || ''}</span>
+    </button>`).join('');
+  $$('#setNavRoot .set-nrow').forEach(b => b.addEventListener('click', () => setSelectCat(b.dataset.cat)));
+}
+
+function buildSetNavSub() {
+  const sub = $('#setNavSub');
+  if (!sub) return;
+  const cat = setStack[1];
+  const kids = SET_CHILDREN[cat] || [];
+  sub.innerHTML = `
+    <button class="set-nrow set-nback" type="button" data-up>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 5l-7 7 7 7"/></svg>
+      <span class="set-nrow-t">${SET_TITLES[cat] || '返回'}</span>
+    </button>` + kids.map(k => `
+    <button class="set-nrow set-nleaf ${setStack[2] === k.id ? 'is-on' : ''}" type="button" data-leaf="${k.id}">
+      <span class="set-ndot"></span><span class="set-nrow-t">${k.name}</span>
+    </button>`).join('');
+  $('[data-up]', sub)?.addEventListener('click', setBack);
+  $$('[data-leaf]', sub).forEach(b => b.addEventListener('click', () => setSelectLeaf(b.dataset.leaf)));
+}
+
+/* ── 设置页内不做任何自动过渡：切页/下钻/返回瞬间到位 ── */
+let _setBackExcl = null;
+function setBackExclusion(on) {
+  on = !!on && activeView === 'set';
+  if (_setBackExcl === on) return;
+  _setBackExcl = on;
+  try { window.Ryken?.setBackGestureExclusion?.(on); } catch {}
+}
+
+let setPopping = false;      // 返回动画进行中
+let setPBSkipPop = false;    // 跟手已经演完，popstate 不要再演一遍
+let setPBPending = null;     // 动画期间又按了返回：排队，演完接着弹
+let setBackLock = 0;         // 已发出 history.back()，等 popstate 或超时解锁
+let setNavSeq = 0;           // 导航版本号：返回动画没演完就切页/进设置时，旧动画的收尾必须作废
+
+function setShowPage(next, { push = false } = {}) {
+  if (!next) return;
+  const pages = $$('#setPages .set-page');
+  const cur = pages.find(p => p.classList.contains('is-on'));
+  /* 无论 cur 是不是 next 都要清内联样式：横屏「关于」映射到 root 页（setPageEl('about')），
+     转屏/重复渲染时 cur === next，若提前 return，上次动画残留的 transform/opacity 会一直留着，
+     页面就「卡住 / 显示不全」。 */
+  pages.forEach(p => {
+    p.classList.remove('is-on', 'behind', 'pback', 'pane-in');
+    p.style.transition = '';
+    p.style.transform = '';
+    p.style.opacity = '';
+    p.style.borderRadius = '';
+    p.style.boxShadow = '';
+    p.style.zIndex = '';
+  });
+  /* 父页放在下面（-23%/.42），给预测性返回留出可跟手的底页。
+     注意 parent 可能和 next 是同一个元素（横屏「关于」= root 页），加 behind 会把它自己藏掉。 */
+  const parentId = setStack[setStack.length - 2];
+  if (parentId) {
+    const parent = setPageEl(parentId);
+    if (parent && parent !== next) parent.classList.add('behind');
+  }
+  next.classList.add('is-on');
+  /* 宽屏：真换页时给一个纯位移的入场动画（转屏/同页重渲染不加） */
+  if (cur && cur !== next && isSetWide()) next.classList.add('pane-in');
+  if (push) next.scrollTop = 0;
+}
+
+function setTitles(curText, prevText) {
+  const c = $('#setTitleCur'), p = $('#setTitlePrev');
+  /* 落位时一并清掉动画期间给 span 的 -38 补偿（盒子位置此时已由箭头显隐决定） */
+  if (c) { c.textContent = curText; c.style.opacity = '1'; c.style.transform = ''; c.style.transition = ''; }
+  if (p) { p.textContent = prevText || curText; p.style.opacity = '0'; p.style.transform = ''; p.style.transition = ''; }
+}
+
+function setRender({ push = false } = {}) {
+  const view = $('#view-set');
+  if (!view) return;
+  const wide = isSetWide();
+  const top = setTop();
+  view.classList.toggle('set-wide', wide);
+  view.classList.toggle('set-sub', setDepth() > 1);
+
+  const canBack = setDepth() > 1 && !(wide && setDepth() === 2);
+  const back = $('#setBack');
+  if (back) {
+    /* 箭头永久占位（CSS display:grid）：只切透明度和可点性。
+       标题位置因此一级/二级完全一致，切页时文字原地交叉代替即可。 */
+    back.style.opacity = canBack ? '1' : '0';
+    back.style.pointerEvents = canBack ? 'auto' : 'none';
+    back.style.transition = '';
+  }
+  const ttl = $('#setTitle');
+  if (ttl) { ttl.style.transition = ''; ttl.style.transform = ''; }
+  const hd = $('#setHd');
+  if (hd) { hd.style.transition = ''; hd.style.opacity = ''; }
+
+  /* 宽屏选中「关于」：root 页只留关于内容（左栏已提供其它入口） */
+  const rootPage = setPageEl('root');
+  if (rootPage) rootPage.classList.toggle('focus-about', wide && top === 'about');
+
+  setTitles(SET_TITLES[top] || '设置', SET_TITLES[setStack[setStack.length - 2]] || '设置');
+  setShowPage(setPageEl(top), { push });
+  setBackExclusion(canBack);
+
+  const nav = $('#setNav');
+  if (nav) nav.hidden = !wide;
+  if (wide) {
+    const rootList = $('#setNavRoot'), subList = $('#setNavSub');
+    if (setDepth() <= 2) {
+      if (rootList) rootList.hidden = false;
+      if (subList) subList.hidden = true;
+      $$('#setNavRoot .set-nrow').forEach(b => b.classList.toggle('is-on', b.dataset.cat === setStack[1]));
+    } else {
+      if (rootList) rootList.hidden = true;
+      if (subList) subList.hidden = false;
+      buildSetNavSub();
+    }
+  }
+  updateSetSummaries();
+}
+
+/* 下钻动画：新页从右侧滑入，当前页退到 -23%/.42（与返回动画严格对偶）
+   性能要点（真机上「卡一下」的根因）：
+   ① 两个整页都是全屏滚动容器，不提前提层的话每帧都要重栅格 → 先加 .anim(will-change)
+      并空出一帧让合成器建层、预栅格，再开过渡；
+   ② 不用 void offsetWidth 强制同步布局（会在点击瞬间卡住一帧），靠 rAF 分帧；
+   ③ 只动 transform / opacity 这类合成器属性，translate3d 保证走 GPU。 */
+function setPushAnimated() {
+  const to = setPageEl(setTop());
+  const pages = $$('#setPages .set-page');
+  const from = pages.find(p => p.classList.contains('is-on'));
+  const mySeq = ++setNavSeq;
+  /* 宽屏是左右栏并排，页面不是叠在一起推入的：做滑动/淡入只会整块闪一下，直接落位 */
+  if (cfg.motion === false || isSetWide() || !from || !to || from === to) { setRender({ push: true }); return; }
+  pages.forEach(p => {
+    if (p === to || !p.style.cssText) return;   // 只清有内联残留的页
+    p.style.transition = ''; p.style.transform = ''; p.style.opacity = ''; p.style.zIndex = '';
+    p.classList.remove('anim');
+  });
+  from.classList.add('anim'); to.classList.add('anim');
+  to.style.transition = 'none';
+  to.style.transform = 'translate3d(100%,0,0)';
+  to.style.opacity = '0';
+  to.style.zIndex = '5';
+  from.style.transition = 'none';
+  from.style.zIndex = '4';
+  /* 箭头淡入（占位已存在，无布局跳动）；标题原地交叉：旧名淡出、新名淡入，位置不动 */
+  const bk0 = $('#setBack'), c0 = $('#setTitleCur'), pv0 = $('#setTitlePrev');
+  if (bk0 && setDepth() > 1) bk0.style.opacity = '0';
+  if (c0) c0.style.transform = '';
+  if (pv0) pv0.style.transform = '';
+
+  requestAnimationFrame(() => {
+    if (setNavSeq !== mySeq) return;
+    to.style.transition = 'transform .26s cubic-bezier(.2,0,0,1), opacity .18s ease';
+    from.style.transition = 'transform .26s cubic-bezier(.2,0,0,1), opacity .18s ease';
+    to.style.transform = 'translate3d(0,0,0)';
+    to.style.opacity = '1';
+    from.style.transform = 'translate3d(-23%,0,0)';
+    from.style.opacity = '.42';
+    /* 标题交叉：旧名原地淡出，新名原地淡入 */
+    if (pv0) { pv0.textContent = SET_TITLES[setTop()] || '设置'; pv0.style.transition = 'opacity .18s ease'; pv0.style.opacity = '1'; }
+    if (c0) { c0.style.transition = 'opacity .18s ease'; c0.style.opacity = '0'; }
+    if (bk0) { bk0.style.transition = 'opacity .2s ease'; bk0.style.opacity = '1'; }
+  });
+
+  setTimeout(() => {
+    if (setNavSeq !== mySeq) return;   // 期间又导航了，这次收尾作废
+    from.classList.remove('anim'); to.classList.remove('anim');
+    setRender({ push: true });
+  }, 300);
+}
+
+function setSelectCat(cat) {
+  if (!cat) return;
+  /* 竖屏：「关于」是页内展开块，点它是折叠/展开，不进入下一级 */
+  if (cat === 'about' && !isSetWide()) { toggleSetAbout(); return; }
+  if (setTop() === cat) return;
+  if (isSetWide()) {
+    setNavSeq++;
+    setStack = ['root', cat];
+    setRender({ push: true });   // 宽屏换分类也回顶：root 页在「关于」下会被裁短，留着旧滚动位置会看到空白
+    try { history.replaceState({ setDepth: 2 }, ''); } catch {}
+  } else {
+    /* 动画没演完就在列表上点了另一个分类：此时栈深已经是 2，
+       再 push 一条同深度的记录会让「返回」第一次落空（popstate 的 target 等于栈深，被忽略）。
+       已经在二级就换成 replace。 */
+    const replace = setDepth() >= 2;
+    setStack = ['root', cat];
+    setPushAnimated();
+    try {
+      if (replace) history.replaceState({ setDepth: 2 }, '');
+      else history.pushState({ setDepth: 2 }, '');
+    } catch {}
+  }
+}
+
+function setSelectLeaf(id) {
+  if (!id || setDepth() < 2) return;
+  if (setDepth() === 3) {
+    if (setStack[2] === id) return;
+    setStack[2] = id;
+    setPushAnimated();
+    try { history.replaceState({ setDepth: 3 }, ''); } catch {}
+  } else {
+    setStack = [setStack[0], setStack[1], id];
+    setPushAnimated();
+    try { history.pushState({ setDepth: 3 }, ''); } catch {}
+  }
+}
+
+function setPopTo(depth) {
+  if (depth < 1) depth = 1;
+  setNavSeq++;
+  while (setStack.length > depth) setStack.pop();
+  if (isSetWide() && setStack.length < 2) setStack.push('about');
+  setRender();
+}
+
+function setPopAnimated(target) {
+  if (target < 1) target = 1;
+  if (isSetWide() && target < 2) target = 2;
+  if (target >= setDepth()) { setPopTo(target); return; }
+  if (setPopping) { setPBPending = target; return; }
+  if (setPBSkipPop) { setPBSkipPop = false; setPopTo(target); return; }
+  const cur = setPageEl(setTop());
+  const parentId = setStack[target - 1];
+  const parent = setPageEl(parentId);
+  /* 宽屏：右栏是并排替换，不做滑动/淡出（否则整块内容闪一下） */
+  if (!cur || !parent || isSetWide() || cfg.motion === false) { setPopTo(target); return; }
+  setPopping = true;
+  const mySeq = ++setNavSeq;
+
+  const c = $('#setTitleCur'), pv = $('#setTitlePrev');
+  const parentTitle = SET_TITLES[parentId] || '设置';
+
+  /* 提层 + 静态投影（投影只在开始时画一次，动画期间不再重绘） */
+  cur.classList.add('anim'); parent.classList.add('anim');
+  parent.classList.remove('is-on', 'behind');
+  parent.style.transition = 'none';
+  parent.style.transform = 'translate3d(-23%,0,0)';
+  parent.style.opacity = '.42';
+  parent.style.zIndex = '4';
+  cur.style.transition = 'none';
+  cur.style.zIndex = '5';
+  cur.style.boxShadow = '-18px 0 40px rgba(0,0,0,.28)';
+  /* 退回一级：箭头淡出（占位仍在），标题原地交叉代替 —— 位置不动，不转移视线 */
+  const bk = $('#setBack');
+  const toRoot = target <= 1;
+
+  requestAnimationFrame(() => {
+    if (setNavSeq !== mySeq) return;
+    parent.style.transition = 'transform .24s cubic-bezier(.2,0,0,1), opacity .2s ease';
+    cur.style.transition = 'transform .24s cubic-bezier(.2,0,0,1), opacity .2s ease, border-radius .2s ease';
+    parent.style.transform = 'translate3d(0,0,0)';
+    parent.style.opacity = '1';
+    cur.style.transform = 'translate3d(100%,0,0) scale(.95)';
+    cur.style.opacity = '0';
+    cur.style.borderRadius = '18px';
+    /* 顶栏常驻，标题交叉成父页标题（root 的标题就是「设置」） */
+    if (pv) { pv.textContent = parentTitle; pv.style.transition = 'opacity .18s ease'; pv.style.opacity = '1'; }
+    if (c) { c.style.transition = 'opacity .18s ease'; c.style.opacity = '0'; }
+    if (toRoot && bk) { bk.style.transition = 'opacity .12s ease'; bk.style.opacity = '0'; }
+  });
+
+  setTimeout(() => {
+    /* 动画期间用户又切了 Tab / 进了别的页：这次返回的收尾直接作废，
+       否则会把栈强行弹回去（典型症状：点返回后立刻点「设置」Tab，落到 root 而不是关于）。 */
+    if (setNavSeq !== mySeq) { setPopping = false; return; }
+    while (setStack.length > target) setStack.pop();
+    if (isSetWide() && setStack.length < 2) setStack.push('about');
+    cur.classList.remove('anim'); parent.classList.remove('anim');
+    setRender();
+    setPopping = false;
+    const q = setPBPending;
+    setPBPending = null;
+    if (q != null && q < setDepth()) setPopAnimated(q);
+  }, 270);
+}
+
+function setBack() {
+  /* 连点保护：history.back() 是异步的，同一帧里连点两次会连退两层，
+     极端情况下会退到上一张文档（= 退出 App）。 */
+  if (setBackLock || setPopping) return;
+  const depth = setDepth();
+  const canPop = depth > 1 && !(isSetWide() && depth === 2);
+  const st = history.state && history.state.setDepth;
+  if (canPop) {
+    if (st && st > 1) {
+      setBackLock = 1;
+      setTimeout(() => { setBackLock = 0; }, 400);
+      try { history.back(); return; } catch { setBackLock = 0; }
+    }
+    setPopAnimated(depth - 1);
+    return;
+  }
+  /* 已经在一级（宽屏二级同样没有更上一层）：退出设置，回到进来之前的 Tab */
+  if (st >= 1) {
+    setBackLock = 1;
+    setTimeout(() => { setBackLock = 0; }, 400);
+    try { history.back(); return; } catch { setBackLock = 0; }
+  }
+  setLeaveByBack();
+}
+
+/* 退出设置：回到进入设置前所在的 Tab（由返回键触发，history 已经退到 0 那一层） */
+let setPrevTab = 'live';
+let setLeaving = 0;
+function setLeaveByBack() {
+  if (activeView !== 'set') return;
+  setNavSeq++;
+  setStack = ['root'];
+  setLeaving = 1;
+  try { switchView(setPrevTab || 'live'); } finally { setLeaving = 0; }
+}
+
+/* 把 history 的 setDepth 对齐到当前栈深。
+   replace=true：只改当前这一层的深度标记，不增删 history 条目 —— 转屏用，
+   因为「在设置页」这件事没变，只是内部层级表示从 1 层变成 2 层（或反之）。
+   用 go() 去凑的话，横屏(2)转竖屏(1)会退到入口那条（setDepth 0），触发离开设置。 */
+function setSyncHistoryDepth(depth, replace) {
+  const st = history.state && history.state.setDepth;
+  if (st === depth) return;
+  try {
+    if (replace) history.replaceState({ setDepth: depth }, '');
+    else if (st == null) history.replaceState({ setDepth: depth }, '');
+    else if (st < depth) history.pushState({ setDepth: depth }, '');
+    else history.go(depth - st);   // 负数=后退；回退后 popstate 里 target>=栈深，直接落位不播动画
+  } catch {}
+}
+
+/* 回顶：进设置时视图可能还是 display:none（切 Tab 的类名在 setOnEnter 之后才加），
+   此时改 scrollTop 是空操作，所以补一帧再设一次。 */
+function setScrollRootTop() {
+  const doIt = () => { const rp = setPageEl('root'); if (rp) rp.scrollTop = 0; };
+  doIt();
+  requestAnimationFrame(doIt);
+}
+
+function setOnEnter(prev) {
+  if (prev && prev !== 'set') setPrevTab = prev;
+  setNavSeq++;
+  /* 竖屏：一级就是 5 个大项（关于是页内展开块）；宽屏：左栏 + 右栏关于 */
+  setStack = isSetWide() ? ['root', 'about'] : ['root'];
+  setAboutOpen(true);                      // 关于默认展开
+  setScrollRootTop();
+  setRender();
+  setSyncHistoryDepth(setStack.length);    // 0 → 1（宽屏 2）压一层，返回才有得退
+}
+
+function setResetToAbout() {
+  setNavSeq++;
+  setStack = isSetWide() ? ['root', 'about'] : ['root'];
+  setAboutOpen(true);
+  setScrollRootTop();
+  setRender();
+  setSyncHistoryDepth(setStack.length);
+}
+
+function setOnLeave() {
+  setNavSeq++;
+  setBackExclusion(false);
+  setStack = ['root'];
+  if (setLeaving) return;   // 由返回键触发：history 已经退到 0 那一层了
+  /* 以 history 为准而不是栈：返回动画还没演完就切走时，栈和 history 可能不同步 */
+  const st = (history.state && history.state.setDepth) || 0;
+  if (st >= 1) { try { history.go(-st); } catch {} }
+}
+
+function initSetNav() {
+  buildSetNavRoot();
+  setStack = ['root'];
+  /* 启动时 history 标记为「不在设置页」，真正进设置时由 setOnEnter 压层 */
+  try { history.replaceState({ setDepth: 0 }, ''); } catch {}
+  setRender();
+}
+
+/* ══════════ 预测性返回：左边缘拖动，页面跟手 ══════════
+   原生层用 setSystemGestureExclusionRects 把左缘 30dp×200dp 让给 WebView
+   （Ryken.setBackGestureExclusion），这里负责跟手位移与松手判定。 */
+let setPB = null;
+
+function pbTitleInit() {
+  const c = $('#setTitleCur'), p = $('#setTitlePrev');
+  if (!c || !p) return;
+  c.textContent = SET_TITLES[setTop()] || '设置';
+  p.textContent = SET_TITLES[setStack[setStack.length - 2]] || '设置';
+  c.style.opacity = '1'; p.style.opacity = '0';
+  c.style.transform = ''; c.style.transition = ''; p.style.transform = ''; p.style.transition = '';
+}
+
+function pbApply(p) {
+  if (!setPB) return;
+  const { cur, parent, w } = setPB;
+  p = Math.max(0, Math.min(1, p));
+  cur.style.transform = `translateX(${p * w}px) scale(${1 - 0.05 * p})`;
+  cur.style.borderRadius = `${18 * p}px`;
+  cur.style.boxShadow = `-20px 0 46px rgba(0,0,0,${0.18 + 0.3 * p})`;
+  parent.style.transform = `translateX(${-23 * (1 - p)}%)`;
+  parent.style.opacity = String(0.42 + 0.58 * p);
+  const c = $('#setTitleCur'), pv = $('#setTitlePrev');
+  if (c) c.style.opacity = String(1 - p);
+  if (pv) pv.style.opacity = String(p);
+  /* 拖向一级时箭头跟着淡出、标题跟着左移（和点返回的收尾一致） */
+  if (parent === setPageEl('root')) {
+    const bk = $('#setBack');
+    if (bk) bk.style.opacity = String(1 - p);
+  }
+}
+
+function pbFinish(commit) {
+  if (!setPB) return;
+  const { cur, parent, w } = setPB;
+  const toRoot = parent === setPageEl('root');
+  const bk = $('#setBack');
+  cur.style.transition = 'transform .24s cubic-bezier(.2,0,0,1), opacity .2s ease, border-radius .2s ease, box-shadow .2s ease';
+  parent.style.transition = 'transform .24s cubic-bezier(.2,0,0,1), opacity .2s ease';
+  const c = $('#setTitleCur'), pv = $('#setTitlePrev');
+  if (commit) {
+    cur.style.transform = `translateX(${w}px) scale(.95)`;
+    cur.style.opacity = '0';
+    parent.style.transform = 'translateX(0)';
+    parent.style.opacity = '1';
+    if (c) c.style.opacity = '0';
+    if (pv) pv.style.opacity = '1';
+    if (toRoot) {
+      if (bk) { bk.style.transition = 'opacity .12s ease'; bk.style.opacity = '0'; }
+    }
+    setTimeout(() => {
+      setPB = null;
+      const st = history.state && history.state.setDepth;
+      if (st && st > 1) {
+        setPBSkipPop = true;
+        try { history.back(); return; } catch { setPBSkipPop = false; }
+      }
+      setPopTo(setDepth() - 1);
+    }, 250);
+  } else {
+    cur.style.transform = 'translateX(0) scale(1)';
+    cur.style.borderRadius = '0';
+    cur.style.boxShadow = '';
+    cur.style.opacity = '1';
+    parent.style.transform = 'translateX(-23%)';
+    parent.style.opacity = '.42';
+    if (c) c.style.opacity = '1';
+    if (pv) pv.style.opacity = '0';
+    if (toRoot) {
+      if (bk) { bk.style.transition = 'opacity .18s ease'; bk.style.opacity = '1'; }
+    }
+    setTimeout(() => {
+      cur.style.transition = ''; parent.style.transition = '';
+      cur.classList.remove('pback');
+      setPB = null;
+    }, 260);
+  }
+}
+
+(function bindSetPredictiveBack() {
+  const view = $('#view-set');
+  if (!view) return;
+  view.addEventListener('pointerdown', e => {
+    if (activeView !== 'set' || setPB) return;
+    if (setPopping) return;
+    if (setDepth() <= 1) return;
+    if (isSetWide()) return;   // 宽屏右栏是并排替换，没有「页面推入」可跟手
+    if (document.querySelector('.cp-sheet.on')) return;
+    const r = view.getBoundingClientRect();
+    if (e.clientX - r.left > 30) return;
+    /* 边缘热区里的按钮/开关/输入框不抢：保证返回箭头和行内控件照常点 */
+    if (e.target.closest && e.target.closest('button, a, label, input, textarea')) return;
+    const cur = setPageEl(setTop());
+    const parent = setPageEl(setStack[setStack.length - 2]);
+    if (!cur || !parent) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setPB = {
+      cur, parent, w: window.innerWidth, dx: 0,
+      startClientX: e.clientX, lastX: e.clientX, lastT: performance.now(), v: 0,
+    };
+    cur.classList.add('pback');
+    cur.style.zIndex = '5'; parent.style.zIndex = '4';
+    cur.style.transition = 'none'; parent.style.transition = 'none';
+    parent.classList.remove('is-on'); parent.classList.add('behind');
+    pbTitleInit();
+    try { view.setPointerCapture(e.pointerId); } catch {}
+  }, true);
+
+  view.addEventListener('pointermove', e => {
+    if (!setPB) return;
+    const d = Math.max(0, Math.min(setPB.w, e.clientX - setPB.startClientX));
+    const now = performance.now();
+    setPB.v = (e.clientX - setPB.lastX) / Math.max(1, now - setPB.lastT);
+    setPB.lastX = e.clientX; setPB.lastT = now;
+    setPB.dx = d;
+    pbApply(d / setPB.w);
+  }, { passive: true });
+
+  view.addEventListener('pointerup', () => {
+    if (!setPB) return;
+    pbFinish(setPB.dx > setPB.w * 0.25 || setPB.v > 0.5);
+  });
+  view.addEventListener('pointercancel', () => { if (setPB) pbFinish(false); });
+})();
+
+/* 绑定：首页大项 / 子页入口 / 顶栏返回 */
+$$('#setPages .set-cat').forEach(b => b.addEventListener('click', () => setSelectCat(b.dataset.cat)));
+$$('#setPages [data-push]').forEach(b => b.addEventListener('click', () => setSelectLeaf(b.dataset.push)));
+$('#setBack')?.addEventListener('click', setBack);
+
+/* 数值步进 */
+$$('#view-set [data-adj]').forEach(b => b.addEventListener('click', () => {
+  const map = { v: '#sOv', i: '#sOi', p: '#sOp' };
+  const el = $(map[b.dataset.adj]);
+  if (!el) return;
+  const v = Math.max(1, Math.min(2, (parseFloat(el.value) || 1) + (+b.dataset.d)));
+  el.value = v.toFixed(2);
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}));
+
+/* 缓存滑杆 / 档位：都回写 #sBufMB，复用原有的 change 处理 */
+$('#setCacheRange')?.addEventListener('input', e => {
+  const inp = $('#sBufMB'); if (!inp) return;
+  inp.value = +e.target.value;
+  inp.dispatchEvent(new Event('change', { bubbles: true }));
+});
+$$('#setCacheChips button').forEach(b => b.addEventListener('click', () => {
+  const inp = $('#sBufMB'); if (!inp) return;
+  inp.value = +b.dataset.mb;
+  inp.dispatchEvent(new Event('change', { bubbles: true }));
+}));
+$('#sBufMB')?.addEventListener('change', () => { syncSetCacheUI(); updateSetSummaries(); });
+
+/* 新开关：辅助曲线 / 界面动画 */
+$('#sShowSmall')?.addEventListener('change', e => {
+  cfg.showSmall = e.target.checked; save(); applyChartCfg();
+});
+/* 返回键 / 系统返回：history 里每层压一个 setDepth（0 = 不在设置页） */
+window.addEventListener('popstate', e => {
+  if (document.querySelector('.cp-sheet.on')) return;   // 取色面板自己处理
+  setBackLock = 0;
+  if (activeView !== 'set') return;
+  const target = (e.state && e.state.setDepth) || 0;
+  if (target < 1) { setLeaveByBack(); return; }   // 退到设置这一层之外
+  if (target >= setStack.length) return;
+  setPopAnimated(target);
+});
+
+/* 转屏 / 改窗口：竖屏 drop 掉「关于」这一层，宽屏补上；布局切到双栏 */
+let _setRz = 0;
+window.addEventListener('resize', () => {
+  clearTimeout(_setRz);
+  _setRz = setTimeout(() => {
+    if (activeView !== 'set') return;
+    const wide = isSetWide();
+    if (wide && setStack.length < 2) setStack = ['root', 'about'];
+    if (!wide && setTop() === 'about') setStack = ['root'];
+    _setBackExcl = null;   // 转屏后手势排除区要按新高度重算
+    /* 转屏后回顶：横屏「关于」只显示关于块，若沿用竖屏时的滚动位置会落到空白区 */
+    setRender({ push: true });
+    /* 只改当前这一层的深度标记（不能 go，否则会退到「不在设置」那条） */
+    setSyncHistoryDepth(setStack.length, true);
+  }, 160);
+});
+
+initSetNav();
 
 /* ══════════ 演示模式（Beta19，用户 2026-10-11）══════════
    开启：无真设备时生成演示数据（测量帧 + PD 协商序列），各页面同显。
@@ -1095,6 +2024,10 @@ function startDemoEngine() {
      只调 source.start() 会被守卫挡住（demo 不会真的起泵） */
   return recorder.stop().then(() => recorder.start()).then(() => {
     clearSessionData({ protocol: true });   // 演示数据从零起，不接在真机数据后面
+    /* ★ 演示数据在流动 → UI 必须是「记录中」，否则就是「按钮说没记录、曲线却在动」的分叉
+       （2026-10-24 用户实测报障：上一版这里调了 setRecording(false)，正是那个分叉的来源）。
+       原生侧的 CPU 唤醒锁由 setRecording 里的 `!source.demo` 判定自动不持 —— 演示不读 USB。 */
+    setRecording(true);
     if (!pd.running) pdSetRun(true);     // 演示模式自动收报文（按钮态同步）
     setConn('off', '演示模式 · 无真设备', DEMO_DEVICE);
     watchRealDevice();
@@ -1106,6 +2039,11 @@ function stopDemoEngine() {
      watch 的生命周期由调用方管（用户关开关 / 循环自身退出条件） */
   return recorder.stop().then(() => recorder.start()).then(() => {
     clearSessionData({ protocol: true });   // 清掉演示数据，回到干净的会话
+    /* 演示引擎已撤（source.demo=null）→ 让原生重新判定：真机记录该持的 CPU 唤醒锁补回来。
+       ★ 判据用 recorder.running 而不是 app.js 的 running：上面 recorder.start() 已经把泵
+       启动了、freezeStore 也置回 false，数据确实在入库。用 running 的话，「演示中点停止 →
+       插上真机」会变成按钮显示「开始记录」、曲线却在动，而且不持唤醒锁（息屏静默丢数据）。 */
+    if (recorder.running) setRecording(true);
   });
 }
 function watchRealDevice() {
@@ -1147,7 +2085,7 @@ function applyDemoMode() {
     if (pd.running) pdSetRun(false);
     const st = source.status();
     setConn(st.connected ? 'on' : 'off', st.connected ? '已连接' : '未连接',
-      st.device ? { name: st.device.productName || 'RK-X3', sn: st.productSn || '—', version: st.fwVersion || '—' } : null);
+      st.device ? { name: st.device.productName || 'X3', sn: st.productSn || '—', version: st.fwVersion || '—' } : null);
     toast('演示模式已关闭，演示数据已清空', 2000);
   }).catch(() => {});
 }
@@ -1332,7 +2270,7 @@ $('#btnExportCsv2').addEventListener('click', exportCsv);
    ⚠ Android WebView **不会处理** blob: + a.download（本工程没装 DownloadListener）
    —— 原来那两个导出按钮在 APK 里点了毫无反应，只有 PC 桥接浏览器里能用。
    真机改走原生分块写：JS 切片 → Ryken.fileBegin / fileWrite(B64) / fileEnd，
-   落到公共 Download/RYKEN/（API 29+ MediaStore，免权限，文件管理器 / USB 直接可见）。 */
+   落到公共 Download/RKMetter/（API 29+ MediaStore，免权限，文件管理器 / USB 直接可见）。 */
 const EXPORT_CHUNK = 131072;                       // 128KiB；base64 分片必须 4 字节对齐
 function isAndroidApp() { try { return window.Ryken?.platform?.() === 'android'; } catch { return false; } }
 /* 文件名时间戳：20261011-165500（本地时间，可读、天然不重名） */
@@ -1386,100 +2324,128 @@ $('#btnExportPng').addEventListener('click', () => {
   catch (e) { return toast('导出失败：' + (e?.message || e), 3000); }
   if (isAndroidApp()) {
     const url = cv.toDataURL('image/png');
-    return void saveB64ToFile(`ryken-${fileStamp()}.png`, 'image/png', url.slice(url.indexOf(',') + 1));
+    return void saveB64ToFile(`rkmetter-${fileStamp()}.png`, 'image/png', url.slice(url.indexOf(',') + 1));
   }
   cv.toBlob(b => {
     const a = document.createElement('a');
     a.href = URL.createObjectURL(b);
-    a.download = `ryken-${Date.now()}.png`; a.click();
+    a.download = `rkmetter-${Date.now()}.png`; a.click();
     toast('图片已导出');
   });
 });
 
-/* ══════════ 导出图片：9:16 竖版 + 表头（Beta20 追加，用户 2026-10-11）══════════
-   原来直接导曲线 canvas —— 竖屏下画布 ≈1:1，用户说"看起来不太行"；
-   且图上没有任何文字说明，别人拿到不知道哪条线是什么、什么时候测的、什么设备。
-   现在输出 **9:16**（逻辑 360×640 × 3 倍 = 1080×1920），并合成：
-     表头 = 品牌 + 导出时间 / 图表名 / 设备型号·SN·固件 / 数据范围·点数·当前视图；
-     中间 = 曲线本体（含纵坐标刻度+单位、横坐标时间刻度）；
-     底部 = 图例（两列：色块 + 代号 + 当前值 + 单位）。
-   ⚠ 逻辑尺寸必须贴近手机（≈360 宽）—— 图表刻度字号是固定 px 的，
-     直接用 1080 逻辑宽会让字小到看不见；靠 scale 放大才能既保持版式又出高清图。 */
-const EXP_W = 360, EXP_H = 640, EXP_SCALE = 3, EXP_HEAD = 80;
+/* ══════════ 导出图片：浮层数据（用户 2026-12-09）══════════
+   导出走的是 chart.renderOffscreen，画的是离屏 canvas —— 屏幕上的
+   .measure-panel / .stats-table 是 DOM，不会跟过去，所以此前导出的图里
+   既没有 T1−T2 逐系列差值，也没有统计窗的总时长/容量/能量/点数。
+   这里把两块浮层的**内容**按同一口径算成 spec，交给 chart._paintPanel 重画。 */
 
+/* 测量窗：T1−T2 逐系列差值 + Δt（口径与 renderMeasurePanel 完全一致） */
+function exportMeasurePanelSpec() {
+  const m = bigChart.measure;
+  if (!m || !store.size) return null;
+  const n = store.size;
+  const i1 = Math.max(0, Math.min(n - 1, bigChart._indexAtTime(m.t1)));
+  const i2 = Math.max(0, Math.min(n - 1, bigChart._indexAtTime(m.t2)));
+  const dt = Math.abs(store.at(i2, 't') - store.at(i1, 't'));
+  const rows = SERIES.filter(se => cfg.visible.includes(se.id)).map(se => {
+    const a = store.at(i1, se.id), b = store.at(i2, se.id);
+    const dg = Math.min(se.digits ?? 3, 4);
+    return {
+      color: cfg.colors[se.id],
+      cells: [se.code, `${(a - b).toFixed(dg)}${se.unit}`, `${a.toFixed(dg)} → ${b.toFixed(dg)}`],
+    };
+  });
+  if (!rows.length) return null;
+  return {
+    title: 'T1 − T2', note: `Δt ${fmtFootDur(dt)}`,
+    cols: [0.62, 1, 1.5], header: null, rows,
+  };
+}
+
+/* 统计窗：全部 / 窗口 两行的总时长·容量·能量·点数（口径与 updateStatsTable 完全一致） */
+function exportStatsPanelSpec() {
+  if (!store.size) return null;
+  const zero = { time: 0, ah: 0, wh: 0, pts: 0 };
+  let all = { ...zero }, win = { ...zero };
+  const n = store.size;
+  const t0v = store.at(0, 't'), t1v = store.at(n - 1, 't');
+  all = { time: t1v - t0v, ah: (store.at(n - 1, 'cap') || 0) / 1000,
+          wh: store.at(n - 1, 'wh') || 0, pts: n };
+  if (bigChart.fitAll && bigChart.follow) {
+    win = { ...all };
+  } else {
+    const i0 = Math.max(0, Math.min(n - 1, bigChart._indexAtTime(Math.max(bigChart.view.t0, t0v))));
+    const i1 = Math.max(0, Math.min(n - 1, bigChart._indexAtTime(Math.min(bigChart.view.t1, t1v))));
+    if (i1 > i0) {
+      win = { time: store.at(i1, 't') - store.at(i0, 't'),
+              ah: ((store.at(i1, 'cap') || 0) - (store.at(i0, 'cap') || 0)) / 1000,
+              wh: (store.at(i1, 'wh') || 0) - (store.at(i0, 'wh') || 0),
+              pts: i1 - i0 + 1 };
+    }
+  }
+  const cells = (label, color, s) => ({
+    color,
+    cells: [label, fmtFootDur(s.time), s.ah.toFixed(4), s.wh.toFixed(4), s.pts.toLocaleString()],
+  });
+  return {
+    title: '统计', note: bigChart.fitAll && bigChart.follow ? '窗口 = 全部' : '窗口 = 可见区间',
+    cols: [0.55, 1.15, 1, 1, 0.85],
+    header: ['统计', '总时长', '容量Ah', '能量Wh', '点数'],
+    rows: [cells('全部', '#22d38a', all), cells('窗口', '#e879f9', win)],
+  };
+}
+
+/* 导出图片：朝向跟随屏幕（用户 2026-10-31）══════════
+   版式全在 export-image.js 里（单一真实来源，预览页 docs/preview-export.html 跑的是同一份代码）：
+     · 竖屏 → 1080×1920（9:16）四行表头 + 两列图例
+     · 横屏 → 1920×1080（16:9）两行表头 + 一行图例，曲线区吃到 74% 高度
+   这里只负责**从 DOM 收集文案与配色** —— 版式调整不用改这个文件。 */
 function buildExportCanvas() {
-  const vis = bigChart.series.filter(s => bigChart._isVis(s));
-  const footRows = Math.ceil(vis.length / 2);
-  const footH = Math.max(52, 22 + footRows * 20);
-  const chartH = EXP_H - EXP_HEAD - footH;
-
   /* 配色跟当前主题走（浅色主题导出的就是浅色图），文字色取 CSS 变量 */
   const cssv = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-  const bg = cssv('--bg') || '#0e1319';
-  const tx = cssv('--tx') || '#e6edf5';
-  const tx2 = cssv('--tx-2') || '#9fb0c4';
-  const tx3 = cssv('--tx-3') || '#5d6b80';
-  const line = cssv('--line') || '#22303f';
-
-  const chartCv = bigChart.renderOffscreen(EXP_W, chartH, EXP_SCALE, bg);
-
-  const out = document.createElement('canvas');
-  out.width = EXP_W * EXP_SCALE;
-  out.height = EXP_H * EXP_SCALE;
-  const c = out.getContext('2d');
-  c.setTransform(EXP_SCALE, 0, 0, EXP_SCALE, 0, 0);
-  c.fillStyle = bg; c.fillRect(0, 0, EXP_W, EXP_H);
-
-  const P = 12;
-  const txt = (str, x, y, o = {}) => {
-    const { size = 11, color = tx2, align = 'left', weight = 400, mono = false } = o;
-    c.font = `${weight} ${size}px ${mono
-      ? 'ui-monospace, SFMono-Regular, Menlo, monospace'
-      : '-apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif'}`;
-    c.fillStyle = color; c.textAlign = align; c.textBaseline = 'alphabetic';
-    c.fillText(str, x, y);
-  };
-  const hr = (y) => { c.strokeStyle = line; c.lineWidth = 1;
-    c.beginPath(); c.moveTo(P, y); c.lineTo(EXP_W - P, y); c.stroke(); };
-
-  /* ── 表头：4 行 ── */
-  const d = new Date(), p2 = n => String(n).padStart(2, '0');
-  txt('RYKEN', P, 22, { size: 16, color: tx, weight: 700 });
-  txt(`导出 ${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`,
-      EXP_W - P, 20, { size: 10, color: tx3, align: 'right', mono: true });
-  txt($('#chartTitle')?.textContent || '实时测试曲线', P, 43, { size: 13, color: tx, weight: 600 });
 
   const devBits = [];
   const dn = $('#devName')?.textContent?.trim(), ds = $('#devSn')?.textContent?.trim(), df = $('#devVer')?.textContent?.trim();
   if (dn && dn !== '—') devBits.push(dn);
   if (ds && ds !== '—') devBits.push('SN ' + ds);
   if (df && df !== '—') devBits.push('固件 ' + df);
-  txt(devBits.length ? devBits.join(' · ') : ($('#connText')?.textContent || '未检测到设备'),
-      P, 60, { size: 10, color: tx2 });
 
-  const [ta, tb] = store.timeRange();
-  const viewTxt = bigChart.fitAll ? '总览' : bigChart.follow ? '跟随最新' : '自由查看';
-  txt(`${fmtTime(ta)} ~ ${fmtTime(tb)} · ${store.size.toLocaleString()} 点 · ${viewTxt}`,
-      P, 75, { size: 10, color: tx3, mono: true });
-  hr(EXP_HEAD - 6);
+  /* 浮层：测量模式带 T1−T2 差值窗，统计模式带统计窗；
+     其它模式（实时曲线）两块都不显示，导出也保持干净。 */
+  const panels = [];
+  if (cfg.chartMode === 'measure') {
+    const sp = exportMeasurePanelSpec();
+    if (sp) panels.push(sp);
+  } else if (cfg.chartMode === 'stat') {
+    const sp = exportStatsPanelSpec();
+    if (sp) panels.push(sp);
+  }
 
-  /* ── 曲线本体 ── */
-  c.drawImage(chartCv, 0, EXP_HEAD, EXP_W, chartH);
-
-  /* ── 底部图例（两列）──
-     数值 3 位小数 + 空格 + 单位：7 位有效数字在 360 宽的图例格子里太挤、也不好看 */
-  hr(EXP_H - footH + 4);
-  const last = store.row(store.size - 1);
-  const colW = (EXP_W - P * 2) / 2;
-  vis.forEach((s, i) => {
-    const x = P + (i % 2) * colW;
-    const y = EXP_H - footH + 24 + ((i / 2) | 0) * 20;
-    c.fillStyle = cfg.colors[s.id];
-    c.fillRect(x, y - 8, 12, 3);
-    txt(s.code, x + 17, y, { size: 10, color: tx3 });
-    txt(last[s.id].toFixed(3) + ' ' + s.unit, x + 62, y, { size: 10.5, color: tx, mono: true });
+  return buildExportImage({
+    chart: bigChart,
+    series: bigChart.series.filter(s => bigChart._isVis(s)),
+    /* 可见曲线一条都没有时 renderOffscreen 会画「未选择曲线」，此时图例为空 — 照旧 */
+    title: $('#chartTitle')?.textContent?.trim() || '实时测试曲线',
+    device: devBits.length ? devBits.join(' · ') : ($('#connText')?.textContent || '未检测到设备'),
+    range: rangeText(store),
+    points: store.size,
+    view: bigChart.fitAll ? '总览' : bigChart.follow ? '跟随最新' : '自由查看',
+    panels,
+    theme: {
+      bg:  cssv('--bg')     || '#0e1319',
+      tx:  cssv('--tx')     || '#e6edf5',
+      tx2: cssv('--tx-2')   || '#9fb0c4',
+      tx3: cssv('--tx-3')   || '#5d6b80',
+      line: cssv('--line')  || '#22303f',
+      tipBg: cssv('--tip-bg') || 'rgba(14,20,29,.5)',
+      statBg:   cssv('--stat-bg')   || 'rgba(13,18,27,.5)',
+      statHd:   cssv('--stat-hd')   || 'rgba(13,18,27,.8)',
+      statLine: cssv('--stat-line') || 'rgba(160,185,215,.3)',
+      statTx:   cssv('--stat-tx')   || '#ffffff',
+      statTx3:  cssv('--stat-tx-dim') || '#b9c8dd',
+    },
   });
-  return out;
 }
 
 /* CSV 时间列：**毫秒精度**（HH:MM:SS.mmm）。
@@ -1533,11 +2499,11 @@ function exportCsv() {
     const r = store.row(i);
     lines.push(CSV_COLS.map(c => (c.f ? c.out(r[c.f]) : c.out())).join(','));
   }
-  if (isAndroidApp()) return void saveTextToFile(`ryken-${fileStamp()}.csv`, 'text/csv', lines);
+  if (isAndroidApp()) return void saveTextToFile(`rkmetter-${fileStamp()}.csv`, 'text/csv', lines);
   const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `ryken-${Date.now()}.csv`; a.click();
+  a.download = `rkmetter-${Date.now()}.csv`; a.click();
   toast('CSV 已导出');
 }
 /* ══════════ 导入记录：直接读 PC 上位机导出的 CSV（Beta20 追加，用户 2026-10-11）══════════
@@ -1754,7 +2720,7 @@ function pdSetRun(on) {
   /* 关键：只有给设备发"开闸"命令，它才会往主机上报 PD 报文（0x0C/0x10/0x20/0x28）
      与文本事件（0x0B）。命令是 2026-10-10 从官方上位机「开始」抓包得到的：
      AA 07 03 01 00 65 49（见 RykenUsb.protoListen）。 */
-  try { window.Ryken?.protoListen?.(on, 0); } catch {}
+  try { (window.__rykenBridge || window.Ryken)?.protoListen?.(on, 0); } catch {}
   toast(on ? '开始接收协议报文' : '已停止（表格冻结）');
 }
 
@@ -1836,6 +2802,7 @@ function fwCheckIapEnv() {
   if (!R || !R.iapVolumes) return { mount: '浏览器环境，不支持直接刷写', auth: '' };
   let vs = [];
   try { vs = JSON.parse(R.iapVolumes() || '[]'); } catch (e) {}
+  if (!Array.isArray(vs)) vs = [];   // 原生返回异常时不至于整页抛错
   const devs = vs.filter(x => x.removable && !x.emulated);
   if (!devs.length) {
     return { mount: 'U 盘：未检测到', auth: '请按住测试仪「返回」键再插线' };
@@ -1978,8 +2945,15 @@ function nativeYsList(url) {
 let fwJumpUrl = '';                       // 「最新版本」点击跳转地址（每次检查成功后更新）
 $('#fwNew').addEventListener('click', () => {
   if (!fwJumpUrl) return;
-  if (window.Ryken && window.Ryken.openExternal) { try { window.Ryken.openExternal(fwJumpUrl); } catch (e) {} }
-  else window.open(fwJumpUrl, '_blank');  // 浏览器环境
+  /* 双保险：旧版 /wap/ 下载直链已不兼容，回到已验证可访问的空间首页 */
+  if (ysDeadLink(fwJumpUrl)) fwJumpUrl = YS_FW_URL;
+  let ok = false;
+  if (window.Ryken && window.Ryken.openExternal) {
+    try { ok = window.Ryken.openExternal(fwJumpUrl) !== false; } catch (e) { ok = false; }
+  } else {
+    try { ok = !!window.open(fwJumpUrl, '_blank'); } catch (e) { ok = false; }
+  }
+  if (!ok) ysFallbackCopy(fwJumpUrl, '没能唤起浏览器，链接已复制');
 });
 
 $('#btnCheckFw').addEventListener('click', async () => {
@@ -2036,12 +3010,13 @@ $('#btnCheckFw').addEventListener('click', async () => {
     const stS = (source && typeof source.status === 'function') ? source.status() : {};
     const family = modelFamily((stS.device || {}).productName, stS.fwVersion);
     const best = pickFwVersion(txt, family);
-    if (!best) throw new Error(`页面里没有 ${family === 'SE' ? 'X3 SE' : 'RK-X3'} 的版本号`);
-    const famName = best.fam === 'SE' ? 'X3 SE' : 'RK-X3';
-    /* 跳转地址：官方源 → 官网下载页；永硕源 → 对应机型最新固件直链（点击直接下载 .rar）；
-       自定义 → 用户填的源本身。没有直链时永硕回落分享页。 */
+    if (!best) throw new Error(`页面里没有 ${family === 'SE' ? 'X3 SE' : 'X3'} 的版本号`);
+    const famName = best.fam === 'SE' ? 'X3 SE' : 'X3';
+    /* 跳转地址：官方源 → 官网下载页；永硕源 → 永硕空间首页。
+       永硕接口给出的旧 /wap/ 深链已无法稳定打开；首页已实测可访问，用户可从目录中选固件。
+       自定义源仍跳用户配置的地址。 */
     fwJumpUrl = mode === 'official' ? OFFICIAL_FW_URL
-      : mode === 'ys' ? (fwFileUrl(txt, best.fam, best.v) || YS_FW_URL)
+      : mode === 'ys' ? YS_FW_URL
       : url;
     $('#fwNew').classList.add('jump');
     $('#fwNew').textContent = `${fmtVer(best.v)}·${famName}`;
@@ -2083,6 +3058,11 @@ function verCmp(a, b) {
   }
   return 0;
 }
+/** release tag 里的构建号：约定写成 v1.1.0-111（也认 1.1.0(111) / 1.1.0+111）；解析不出返回 0 */
+function buildFromTag(tag) {
+  const m = String(tag || '').match(/[-+(](\d{1,6})\)?\s*$/);
+  return m ? +m[1] : 0;
+}
 
 $('#appNew')?.addEventListener('click', () => {
   if (!appJumpUrl) return;
@@ -2093,8 +3073,8 @@ $('#appNew')?.addEventListener('click', () => {
 $('#btnAppUpdate')?.addEventListener('click', async () => {
   const out = $('#appNew');
   if (!out) return;
-  appJumpUrl = ''; out.classList.remove('jump');
-  out.textContent = '检查中…';
+  appJumpUrl = ''; out.classList.remove('is-new');
+  out.textContent = '（检查中…）';
   try {
     const url = APP_RELEASES_URL + '.atom';
     let txt;
@@ -2112,30 +3092,43 @@ $('#btnAppUpdate')?.addEventListener('click', async () => {
     if (txt.startsWith('FETCH_ERROR')) throw new Error(txt.slice(12));
     /* 仓库还没发过 Release：atom 里没有 <entry> —— 明说，别报"检查失败"让人以为网络坏了 */
     if (!/<entry[\s>]/.test(txt)) {
-      appJumpUrl = APP_RELEASES_URL; out.classList.add('jump');
-      out.textContent = '暂无 Release';
+      appJumpUrl = APP_RELEASES_URL;
+      out.textContent = '（暂无 Release）';
       toast('仓库还没有发布 Release');
       return;
     }
     const first = txt.split(/<entry[\s>]/)[1] || '';
     /* 优先取 /releases/tag/<tag> —— tag 才是版本号；<title> 是 release 的展示标题，
-       有人会写成「Ryken Mobile v1.0.0」甚至带上日期，抠数字容易抓错。 */
+       有人会写成「RK Metter v1.0.0」甚至带上日期，抠数字容易抓错。 */
     const tag = (first.match(/\/releases\/tag\/([^"'<\s]+)/) || [])[1]
              || (first.match(/<title[^>]*>([^<]+)<\/title>/i) || [])[1];
     if (!tag) throw new Error('订阅源里没有版本号');
     const cur = ($('#appVer')?.textContent || '').trim();
-    if (verCmp(tag, cur) > 0) {
-      appJumpUrl = APP_RELEASES_URL; out.classList.add('jump');
-      out.textContent = `${tag} ↓`;
-      toast(`发现新版本 ${tag}（当前 ${cur || '?'}）`, 3200);
+    /* 以**构建号**为准（用户 2026-10-22）：发行版本名不变、只重新出包时，
+       只有构建号能判断「有没有新东西」。两端都解析得出就比较构建号；
+       老 tag 只有版本名（如 v1.1.0）时退回按版本名比较。 */
+    const curBuild = window.__appBuild || 0;
+    const newBuild = buildFromTag(tag);
+    const newer = (curBuild && newBuild) ? newBuild > curBuild : verCmp(tag, cur) > 0;
+    const curLabel = curBuild ? `当前构建 ${curBuild}` : (cur || '?');
+    if (newer) {
+      /* 结果只写「（有新版本）」，具体是哪个 tag 放到 toast / title 里 —— 用户要的是
+         版本号旁边一个括号，不是把远程版本号塞进这一行（2026-10-22） */
+      appJumpUrl = APP_RELEASES_URL;
+      out.textContent = '（有新版本）';
+      out.title = tag;
+      out.classList.add('is-new');
+      toast(`发现新版本 ${tag}（${curLabel}）`, 3200);
     } else {
-      out.textContent = `${tag}（已是最新）`;
+      out.textContent = '（已是最新）';
+      out.title = tag;
+      out.classList.remove('is-new');
       toast('上位机已是最新版本');
     }
   } catch (e) {
     /* 失败也让它能点进 Releases 页手动看 —— 总比卡在"检查失败"好 */
-    appJumpUrl = APP_RELEASES_URL; out.classList.add('jump');
-    out.textContent = '检查失败';
+    appJumpUrl = APP_RELEASES_URL; out.classList.remove('is-new');
+    out.textContent = '（检查失败）';
     toast('检查失败：' + (e.name === 'AbortError' ? '超时' : e.message), 3000);
   }
 });
@@ -2208,17 +3201,25 @@ function fwFileUrl(txt, family, bestV) {
     const tab = line.indexOf('\t');
     if (tab < 0) continue;
     const hit = fwVerOf(line.slice(0, tab));
-    if (hit && hit.v === bestV && (!family || hit.fam === family)) return line.slice(tab + 1).trim();
+    if (!hit || hit.v !== bestV || (family && hit.fam !== family)) continue;
+    const raw = line.slice(tab + 1).trim();
+    /* 老 /wap/ 格式直链已随永硕改版失效，返回空串让上层回落到空间首页 */
+    if (ysDeadLink(raw)) continue;
+    if (!YS_ALIVE_RE.test(raw)) continue;
+    return raw;
   }
   return '';
 }
 /* 更新源模式切换：官方/永硕 = 内置地址（输入框只读展示）；自定义 = 用户可编辑 */
 const FW_SRC_URLS = { official: OFFICIAL_FW_URL, ys: YS_FW_URL };
+/* 内置源在界面上只显示这行说明：地址本身带品牌域名，展示出来就露了。
+   实际请求仍走 FW_SRC_URLS，检查逻辑一行不动。 */
+const FW_SRC_LABEL = { official: '内置地址 · 自动', ys: '内置地址 · 镜像' };
 $$('#fwSrcSeg .seg').forEach(b => b.addEventListener('click', () => {
   $$('#fwSrcSeg .seg').forEach(x => x.classList.toggle('is-active', x === b));
   cfg.updateSrc = b.dataset.val;
   const inp = $('#fwUrl');
-  if (FW_SRC_URLS[cfg.updateSrc]) { inp.value = FW_SRC_URLS[cfg.updateSrc]; inp.readOnly = true; }
+  if (FW_SRC_URLS[cfg.updateSrc]) { inp.value = FW_SRC_LABEL[cfg.updateSrc]; inp.readOnly = true; }
   else { inp.value = cfg.updateUrl || ''; inp.readOnly = false; inp.focus(); }
   save();
 }));
@@ -2370,7 +3371,7 @@ $('#btnUpgrade').addEventListener('click', async () => {
 
   if (!R || !R.iapWriteBegin) {
     $('#fwHint').classList.add('show');
-    toast('浏览器版不支持直接刷写，请在 Ryken Mobile App 内操作', 3200);
+    toast('浏览器版不支持直接刷写，请在 RK Metter App 内操作', 3200);
     return;
   }
   if (!fwLocalBytes || !fwLocalBytes.length) { toast('请先点「选择固件」挑一个 bin 文件', 2800); return; }
@@ -2562,6 +3563,7 @@ function applyTheme() {
     try { window.Ryken.setNativeTheme(resolved === 'light'); } catch {}
   }
   $$('#themeSeg .seg').forEach(b => b.classList.toggle('is-active', b.dataset.t === t));
+  updateSetSummaries();
 }
 $$('#themeSeg .seg').forEach(b => b.addEventListener('click', () => {
   cfg.theme = b.dataset.t;
@@ -2575,6 +3577,7 @@ $$('#themeSeg .seg').forEach(b => b.addEventListener('click', () => {
 function applyOrientation() {
   const o = cfg.orientation || 'auto';
   $$('#orientSeg .seg').forEach(b => b.classList.toggle('is-active', b.dataset.o === o));
+  updateSetSummaries();
   try {
     if (window.Ryken && window.Ryken.setOrientation) window.Ryken.setOrientation(o);
   } catch {}
@@ -2610,7 +3613,7 @@ function startDebugPanel() {
     const fr = collectFrames();
     if (!fr.length) return toast('还没有数据');
     const head = collectStatusText();
-    const txt = `# RYKEN RK-X3 raw HID frames  (${fr.length})\n# ${head}\n# —— 每行一帧，64 字节 hex ——\n` + fr.join('\n');
+    const txt = `# RK Metter X3 raw HID frames  (${fr.length})\n# ${head}\n# —— 每行一帧，64 字节 hex ——\n` + fr.join('\n');
     try { await navigator.clipboard.writeText(txt); toast(`已复制 ${fr.length} 帧`); }
     catch { toast('复制失败，请长按选中'); }
   });
@@ -2786,9 +3789,15 @@ async function boot() {
   buildChips(); buildColors(); applyChartCfg();
   applySettingsToDOM();   // 所有设置项回填上次的值
   const av = $('#appVer');
-  if (av && $('#aboutVer')) $('#aboutVer').textContent = 'Ryken Mobile ' + av.textContent;
-  /* 顶栏的软件版本号与 #appVer 同源，避免两处版本字符串各自漂移 */
-  if (av && $('#tbVer')) $('#tbVer').textContent = av.textContent;
+  /* 「关于」行只显示应用名（用户 2026-10-22：版本号不在这一行重复）；
+     「版本与更新」行只显示版本串 V1.1.0(111) debug —— 不带应用名前缀 */
+  const vlong = window.__appVerLong || (av ? av.textContent.replace(/^v/i, 'V') : '');
+  if (av && $('#aboutVer')) $('#aboutVer').textContent = vlong;
+  /* 顶栏的短版本串（含构建号），与 #appVer 同源但不同格式 */
+  /* 只在拿到桥给的短串时才改顶栏：浏览器/无桥环境保持 HTML 里的 v1.1.0，
+     不要退回 #appVer 的 v1.1.0-debug（那会把 debug 后缀带回顶栏） */
+  if (av && $('#tbVer') && window.__tbVer) $('#tbVer').textContent = window.__tbVer;
+  if (av && $('#sumAbout')) $('#sumAbout').textContent = 'RK Metter · MIT';
   const isAndroid = !!(window.Ryken && window.Ryken.platform && window.Ryken.platform() === 'android');
 
   if (isAndroid) {
@@ -2804,19 +3813,137 @@ async function boot() {
   setTimeout(queueFitPortraitLive, 700);
 }
 
+// BLE_RELEASE_DISABLED_167: retained for device testing.
+// /* ══════════ 蓝牙桥适配层（2026-11-12）══════════
+//    原生 RykenBle 与 RykenBridge 同名同形，但 connect 需要带参数，
+//    而 AndroidSource 调的是无参 connect() —— 这一步在 JS 侧补齐，
+//    顺带处理"还没有目标设备时自动起一次扫描"。 */
+// function makeBleBridge() {
+//   const B = window.RykenBle;
+//   return {
+//     __ble: true,
+//     platform: () => 'android',
+//     status: () => B.status(),
+//     pollFrames: () => B.pollFrames(),
+//     queuedFrames: () => { try { return B.queuedFrames(); } catch { return 0; } },
+//     sniff: () => B.status(),
+//     linkInfo: () => B.linkInfo(),
+//     connect: () => {
+//       let st = {};
+//       try { st = JSON.parse(B.status() || '{}'); } catch {}
+//       if (!st.addr) { try { B.startScan(8000); } catch {} }
+//       return B.connect('', 'auto');
+//     },
+//     connectTo: (addr, type) => B.connect(addr, type || 'auto'),
+//     disconnect: () => B.disconnect(),
+//     startStream: () => B.startStream(),
+//     stopStream: () => B.stopStream(),
+//     sendReport: (hex) => B.sendReport(hex),
+//     protoListen: (on, type) => B.protoListen(on, type ?? 0),
+//     ensurePerms: () => B.ensurePerms(),
+//     startScan: (ms) => B.startScan(ms),
+//     scanResults: () => B.scanResults(),
+//     forget: () => B.forget(),
+//   };
+// }
+
 async function bootAndroid() {
   // 系统栏高度：insets 回调早于 JS 就绪，这里主动补查一次
   try {
     const sb = JSON.parse(window.Ryken.sysbars() || '{}');
     applySysBars(sb.top, sb.nav, sb.left, sb.right);
   } catch {}
-  const as = new AndroidSource(store);
+  // BLE_RELEASE_DISABLED_167: original link selection retained below.
+  //   /* ★ 链路选择（2026-11-12）：cfg.link 三态 ——
+  //      'usb' 只走 USB、'ble' 只走蓝牙、'auto' 有线优先：
+  //      开机先看 USB 插没插，插着就直连；拔线后由下面的看门狗切到蓝牙。
+  //      两个桥的接口同名同形，AndroidSource / 解码 / 曲线 / 统计 / CSV 全不用改。 */
+  //   /* window.__forceUsb 是排障开关：置 true 后自动模式按「USB 已插入」处理，
+  //      没带线也能验证有线分支（只在当前页面生效，不写配置）。 */
+  //   const autoLink = () => {
+  //     try {
+  //       if (window.__forceUsb || sessionStorage.getItem('ryken.forceUsb') === '1') return true;
+  //     } catch {}
+  //     try { return !!JSON.parse((window.Ryken?.status?.() || '{}')).hasDevice; } catch { return false; }
+  //   };
+  //   const useBle = !!window.RykenBle
+  //     && (cfg.link === 'ble' || (cfg.link === 'auto' && !autoLink()));
+  //   const bridge = useBle ? makeBleBridge() : window.Ryken;
+  const bridge = window.Ryken; // USB only, including upgrades with old BLE preferences.
+  window.__rykenBridge = bridge;           // 协议页「开闸」等零散调用统一走这里
+  const as = new AndroidSource(store, { bridge });
+  as.link = 'usb'; // BLE_RELEASE_DISABLED_167
+  window.__rykenLink = as.link;            // 调试/排障：当前实际走的是哪根管子
   as.decode = (hex, t, rawT) => decodeFrame(hex, t, rawT);   // rawT：原始时间戳，容量/能量积分器用它判会话连续（切换系统时间不打断积分）
   as.decodeProto = (hex) => decodeProtocolFrame(hex);   // PD 报文 / 文本事件（协议事件帧）
   as.onProto = (pf) => pdFeed(pf);
   source = as;
   recorder = new Recorder(as, store);
   applyDataPolicy();
+
+  // BLE_RELEASE_DISABLED_167: retained for device testing.
+  //   /* ★ 蓝牙兜底（2026-11-12）：选了蓝牙链路，但手机这边根本不具备条件
+  //      （没有适配器 / 蓝牙没打开 / 权限没给）12 秒后自动退回 USB 并重载一次 ——
+  //      否则开关一开、手边没有蓝牙模块，整个界面就空着，用户会以为 App 坏了。
+  //      只是「暂时还没连上」不算，模块晚点上电照样能连。每次会话只退一次。 */
+  //   if (cfg.link === 'ble' && useBle) {
+  //     setTimeout(() => {
+  //       try {
+  //         const st = as.status();
+  //         if (st.connected) { sessionStorage.removeItem('ryken.bleFallback'); return; }
+  //         const unusable = st.btSupported === false || st.btOn === false || st.perm === false;
+  //         if (!unusable) return;
+  //         if (sessionStorage.getItem('ryken.bleFallback')) return;
+  //         sessionStorage.setItem('ryken.bleFallback', '1');
+  //         cfg.link = 'usb'; save(); location.reload();
+  //       } catch {}
+  //     }, 12000);
+  //   } else if (useBle) {
+  //     /* 自动模式下不做「改配置」这种事：只提醒一次，用户插线或开蓝牙就恢复 */
+  //     setTimeout(() => {
+  //       try {
+  //         const st = as.status();
+  //         if (st.connected) return;
+  //         if (st.btSupported === false || st.btOn === false || st.perm === false) {
+  //           toast('未接 USB，蓝牙也不可用：插线，或打开蓝牙后进设置连接模块', 3600);
+  //         }
+  //       } catch {}
+  //     }, 9000);
+  //   }
+
+  //   /* ★ 自动链路看门狗（2026-11-12）：只在 'auto' 下工作 ——
+  //      插上 USB → 切回有线；拔线连续 3 次采样（约 4.5 s）都没有 USB 设备、
+  //      而且以前配过蓝牙模块（记住过 MAC）→ 切到蓝牙。
+  //      切换靠重载完成：两条链路共用同一套帧，代价只是中间丢几秒。
+  //      会话内最多切 8 次，防止线头接触不良把页面刷成幻灯片。 */
+  //   if (cfg.link === 'auto') {
+  //     let missUsb = 0, switching = false;
+  //     const bump = () => {
+  //       const n = +(sessionStorage.getItem('ryken.autoSw') || 0);
+  //       if (n >= 8) return false;
+  //       sessionStorage.setItem('ryken.autoSw', String(n + 1));
+  //       return true;
+  //     };
+  //     const go = (msg) => {
+  //       if (switching) return;
+  //       switching = true;
+  //       toast(msg, 1600);
+  //       setTimeout(() => location.reload(), 600);
+  //     };
+  //     setInterval(() => {
+  //       if (switching) return;
+  //       const usb = autoLink();
+  //       if (usb && as.link === 'ble') { if (bump()) go('检测到 USB，切回有线链路…'); return; }
+  //       if (!usb && as.link === 'usb') {
+  //         if (++missUsb < 3) return;
+  //         let saved = '';
+  //         try { saved = window.__bleSaved || window.RykenBle?.lastAddr?.() || ''; } catch {}
+  //         if (saved && bump()) go('USB 已断开，切到蓝牙链路…');
+  //         return;
+  //       }
+  //       missUsb = 0;
+  //     }, 1500);
+  //   }
 
   const st = as.status();
   if (st.device) {

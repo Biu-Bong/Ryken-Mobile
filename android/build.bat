@@ -2,7 +2,7 @@
 chcp 65001 >nul
 setlocal
 REM ============================================================
-REM  Ryken Mobile 手机端上位机 — 一键编译 APK
+REM  RK Metter 手机端上位机 — 一键编译 APK
 REM  ─────────────────────────────────────────────────────────
 REM  换机器 / 换目录只要两步：
 REM    1) 装 JDK 17，设 JAVA_HOME
@@ -56,8 +56,11 @@ copy /y "..\index.html"                         "app\src\main\assets\www\" >nul
 copy /y "..\assets\css\app.css"                 "app\src\main\assets\www\assets\css\" >nul
 copy /y "..\assets\js\app.js"                   "app\src\main\assets\www\assets\js\" >nul
 copy /y "..\assets\js\chart.js"                 "app\src\main\assets\www\assets\js\" >nul
+copy /y "..\assets\js\export-image.js"                 "app\src\main\assets\www\assets\js\" >nul
 copy /y "..\assets\js\transport.js"             "app\src\main\assets\www\assets\js\" >nul
 copy /y "..\assets\js\ryken-protocol.js"        "app\src\main\assets\www\assets\js\" >nul
+copy /y "..\assets\js\color-picker.js"          "app\src\main\assets\www\assets\js\" >nul
+copy /y "..\assets\js\demo.js"                  "app\src\main\assets\www\assets\js\" >nul
 
 echo [2/3] 编译
 call "%GRADLE_CMD%" assembleDebug

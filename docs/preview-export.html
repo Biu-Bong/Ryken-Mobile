@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>RYKEN 曲线导出 · 版式预览</title>
+<style>
+  :root{ --bg:#0e1319; --tx:#e6edf5; --tx2:#9fb0c4; --tx3:#5d6b80; --line:#22303f; }
+  html,body{ margin:0; background:#07090d; color:var(--tx);
+             font:400 13px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+  .wrap{ display:flex; gap:22px; align-items:flex-start; padding:22px; }
+  figure{ margin:0; }
+  figcaption{ padding:8px 2px 10px; color:var(--tx2); font-size:12px; letter-spacing:.02em; }
+  figcaption b{ color:var(--tx); font-weight:600; }
+  figcaption span{ color:var(--tx3); font-family:ui-monospace,monospace; margin-left:8px; }
+  .shot{ display:block; border-radius:10px; box-shadow:0 18px 46px rgba(0,0,0,.65), 0 0 0 1px #1b2330; }
+  body.bare{ background:#000; }
+  body.bare .wrap{ padding:0; gap:0; }
+  body.bare figcaption{ display:none; }
+</style>
+</head>
+<body>
+<div class="wrap" id="wrap"></div>
+<canvas id="host" width="360" height="200" style="position:fixed;left:-9999px;top:0;width:360px;height:200px"></canvas>
+
+<script type="module">
+import { DataStore, SERIES } from '../assets/js/transport.js';
+import { Chart } from '../assets/js/chart.js';
+import { buildExportImage, rangeText, EXPORT_PRESETS } from '../assets/js/export-image.js';
+
+/* ══════════ 造一段像真机的 PD 充电数据（180s / 10SPS）══════════
+   5V 握手 → 9V → 12V → 20V 恒流转恒压 → 尾流，电压台阶 + 电流衰减，
+   用来验证「多条曲线、三种轴位、宽图刻度密度」的版式是否站得住。 */
+function buildDemoStore() {
+  const st = new DataStore(40000);
+  const dt = 100, T = 180000;
+  let cap = 0, wh = 0;
+  for (let t = 0; t <= T; t += dt) {
+    const s = t / 1000;
+    let v, a;
+    if (s < 12)       { v = 5.02;  a = 0.48; }
+    else if (s < 40)  { v = 9.06;  a = 1.92; }
+    else if (s < 58)  { v = 12.03; a = 2.41; }
+    else if (s < 120) { v = 19.98; a = 3.24 - (s - 58) * 0.012; }
+    else              { v = 20.02; a = 0.58 - Math.min(0.32, (s - 120) * 0.004); }
+    v += Math.sin(s * 7.1) * 0.012 + Math.sin(s * 1.3) * 0.022;
+    a += Math.sin(s * 5.3) * 0.010 + Math.cos(s * 2.7) * 0.006;
+    const p = v * a;
+    cap += a * (dt / 1000) * 1000 / 3.6;
+    wh  += p * (dt / 1000) / 3600;
+    st.push({
+      t, vbus: v, ibus: a, pwr: p,
+      cc1: 0.42, cc2: s > 40 ? 0.35 : 0, dp: 0.6, dm: 0.6,
+      temp: 26 + p * 1.1 + Math.sin(s / 9) * 0.6,
+      batt: Math.min(100, 12 + cap / 45), cap, wh,
+    });
+  }
+  return st;
+}
+
+const q = new URLSearchParams(location.search);
+
+const store = buildDemoStore();
+const chart = new Chart(document.getElementById('host'), { windowMs: 30000, area: true, showSmall: true });
+chart.setData(store);
+chart.setColors(Object.fromEntries(SERIES.map(s => [s.id, s.color])));
+/* 默认三条主曲线（与 App 默认 visible 一致）；?series=all 打开全部 11 条，
+   用来验证「参数多的时候图例会不会挤爆」 */
+const wantAll = q.get('series') === 'all';
+chart.setSeries(wantAll ? SERIES : SERIES.filter(s => ['vbus', 'ibus', 'pwr'].includes(s.id)));
+chart.opts.offset = { v: 1.05, i: 1.1, p: 1.15 };
+chart.follow = true;
+chart.fitAll = true;          // 总览：整段 3 分钟
+
+const meta = {
+  chart,
+  series: chart.series.filter(s => chart._isVis(s)),
+  title: '实时测试曲线',
+  device: 'RKX3 SE · SN 3A7F2C19 · 固件 V2.0.3',
+  range: rangeText(store),
+  points: store.size,
+  view: '总览',
+  theme: {
+    bg: '#0e1319', tx: '#e6edf5', tx2: '#9fb0c4', tx3: '#5d6b80',
+    line: '#22303f', tipBg: 'rgba(14,20,29,.5)',
+  },
+};
+
+const only = q.get('only');
+const wrap = document.getElementById('wrap');
+
+function shot(orient, cssW, caption) {
+  const cv = buildExportImage({ ...meta, orientation: orient });
+  cv.className = 'shot';
+  cv.style.width = cssW + 'px';
+  cv.style.height = (cssW * cv.height / cv.width) + 'px';
+  const fig = document.createElement('figure');
+  const cap = document.createElement('figcaption');
+  cap.innerHTML = `<b>${caption}</b><span>${cv.width}×${cv.height} px</span>`;
+  fig.append(cap, cv);
+  wrap.append(fig);
+  return cv;
+}
+
+if (!only || only === 'both') {
+  shot('portrait', 270, '竖屏导出 · 9:16');
+  shot('landscape', 640, '横屏导出 · 16:9');
+} else if (only === 'portrait' || only === 'landscape') {
+  if (q.get('bare')) document.body.classList.add('bare');
+  const cv = buildExportImage({ ...meta, orientation: only });
+  cv.className = 'shot';
+  cv.style.width = cv.width + 'px';            // 1:1 像素（截图即原图）
+  cv.style.height = cv.height + 'px';
+  cv.style.borderRadius = '0';
+  cv.style.boxShadow = 'none';
+  wrap.append(cv);
+}
+document.title = 'ready';
+</script>
+</body>
+</html>

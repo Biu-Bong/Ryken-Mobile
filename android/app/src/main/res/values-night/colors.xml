@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 暗色模式下的启动窗口底色（与 CSS 变量 bg 同值） -->
+    <color name="app_bg">#FF080A0F</color>
+</resources>

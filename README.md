@@ -1,6 +1,6 @@
 <div align="center">
 
-# Ryken Mobile
+# RK Metter
 
 **瑞垦 RK-X3 / X3 SE USB 功率表 · 手机端上位机**
 
@@ -8,7 +8,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Android%207.0%2B-3DDC84.svg)](#兼容设备)
-[![Version](https://img.shields.io/badge/version-1.0.0-orange.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.1.1-22d38a.svg)](CHANGELOG.md)
 [![No Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](#技术栈)
 
 **作者 [Biu-Bong](https://github.com/Biu-Bong)** · 以 MIT 协议开源
@@ -67,6 +67,8 @@ SCP / FCP / AFC / SVOOC 等协议检测，配 16bit ADC 与 4MB Flash 离线存�
   **统计**（全部 / 窗口 × 总时长 / 容量 / 能量 / 点数）
 - 视图：跟随 / 缩放看全部 / 自由查看
 - 测量窗与统计窗为悬浮在图表上的半透明浮层，可拖动、位置记忆、双击标题栏复位
+- **导出图片跟随屏幕方向**：竖屏出 1080×1920（9:16）、横屏出 1920×1080（16:9），
+  表头按方向压缩（横屏两行）、图例按实测文字宽度排布，曲线区吃满剩余高度
 
 **协议**
 - PD 报文实时列表（GOODCRC 可过滤）、报文详情、UFCS 互斥提示
@@ -82,31 +84,88 @@ SCP / FCP / AFC / SVOOC 等协议检测，配 16bit ADC 与 4MB Flash 离线存�
 
 ## 截图
 
-### 竖屏
+> 截图取自 **RK Metter 1.1.1（构建 168）** 的前端资源，**亮色主题** + 演示模式数据
+> （界面上的 `X3 / SN 88888888 / 固件 1.20` 与「演示模式 · 无真设备」就是演示数据源的标识）。
+> 所有图为等比缩放，同一组高度严格一致；导出图为应用真实出图（1080×1920 / 1920×1080）。
 
-| 实时 | 测量（T1/T2 可拖测量线） | 统计 |
-| :---: | :---: | :---: |
-| ![实时](docs/screenshots/01-live.png) | ![测量](docs/screenshots/02-measure.png) | ![统计](docs/screenshots/03-stats.png) |
+### 竖屏 · 390 × 844
 
-曲线特写 —— T1/T2 两条测量线，逐系列标出起止值与 Δt：
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/01-live.png" width="218" height="457" alt="实时"><br>
+      <sub><b>实时</b><br>主卡 VBUS / IBUS / PWR<br>副行 CC1 CC2 D± 温度 容量 能量</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/02-measure.png" width="218" height="457" alt="测量"><br>
+      <sub><b>测量</b><br>T1 / T2 两条可拖测量线<br>逐系列起止值与 Δt</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/03-stats.png" width="218" height="457" alt="统计"><br>
+      <sub><b>统计</b><br>总时长 / 容量 / 能量 / 点数<br>「全部」与「窗口」两组口径</sub>
+    </td>
+  </tr>
+</table>
 
-![曲线特写](docs/screenshots/04-t1t2.png)
+### 曲线特写 · T1 / T2 拖线测量
 
-### 横屏
+<img src="docs/screenshots/04-t1t2.png" width="880" height="316" alt="T1/T2 拖线测量">
+
+两条竖线之间铺半透明色带，读数据线在带内逐系列标出交点值，顶部的差值标签可左右拖动避让。
+
+### 横屏 · 844 × 390
 
 横屏是三栏布局：左侧三张主卡、中间副参数、右侧曲线铺满剩余宽度，看曲线时更舒服。
 
-**实时** —— 主卡 / 副参数 / 实时曲线并排
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/05-live-landscape.png" width="880" height="417" alt="实时（横屏）"><br>
+      <sub><b>实时</b> · 主卡 / 副参数 / 实时曲线并排</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/06-measure-landscape.png" width="880" height="417" alt="测量（横屏）"><br>
+      <sub><b>测量</b> · 右栏曲线 + T1/T2 测量线与差值浮层</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/07-stats-landscape.png" width="880" height="417" alt="统计（横屏）"><br>
+      <sub><b>统计</b> · 悬浮统计窗浮在图上，「全部 / 窗口」两组口径</sub>
+    </td>
+  </tr>
+</table>
 
-![实时（横屏）](docs/screenshots/05-live-landscape.png)
+### 导出图片
 
-**测量** —— 左栏关键指标，右侧曲线 + T1/T2 测量线
+「导出图片」按**当前屏幕方向**出图，横屏拿到的就是横图（同一段数据，横向铺得更开）。
+测量 / 统计模式下导出的图里**带着浮层内容**（T1−T2 逐系列差值、统计表），不是光秃秃一条曲线。
 
-![测量（横屏）](docs/screenshots/06-measure-landscape.png)
+<table>
+  <tr>
+    <td align="center" valign="top" width="30%">
+      <img src="docs/screenshots/08-export-portrait.png" width="195" height="340" alt="导出（竖屏 1080×1920）"><br>
+      <sub><b>竖屏</b> 1080 × 1920（9:16）<br>四行表头 · 两列图例</sub>
+    </td>
+    <td align="center" valign="top" width="70%">
+      <img src="docs/screenshots/09-export-landscape.png" width="585" height="340" alt="导出（横屏 1920×1080）"><br>
+      <sub><b>横屏</b> 1920 × 1080（16:9）<br>两行表头 · 一行图例 · 曲线区吃满剩余高度</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="30%">
+      <img src="docs/screenshots/11-export-11series-portrait.png" width="195" height="340" alt="导出（竖屏，十一条曲线全开）"><br>
+      <sub><b>竖屏 · 11 条全开</b><br>三列图例四行，不溢出</sub>
+    </td>
+    <td align="center" valign="top" width="70%">
+      <img src="docs/screenshots/10-export-11series-landscape.png" width="590" height="340" alt="导出（横屏，十一条曲线全开）"><br>
+      <sub><b>横屏 · 11 条全开</b><br>图例按实测文字宽度分行，曲线仍占 65% 高度</sub>
+    </td>
+  </tr>
+</table>
 
-**统计** —— 悬浮统计窗浮在图上，「全部 / 窗口」两组口径
-
-![统计（横屏）](docs/screenshots/07-stats-landscape.png)
 
 ## 兼容设备
 
@@ -123,8 +182,12 @@ SCP / FCP / AFC / SVOOC 等协议检测，配 16bit ADC 与 4MB Flash 离线存�
 
 ### 方式一：直接安装 APK
 
-到 [Releases](../../releases) 页面下载最新的 `Ryken-Mobile-x.y.z.APK`，安装后插上功率表即可。
-首次插入会弹出 USB 权限请求，勾选「默认用于此设备」可免去每次确认。
+到 [Releases](../../releases) 页面下载最新的 `RK-Metter-1.1.1-168-release.APK`（约 1.11 MB），
+安装后插上功率表即可。首次插入会弹出 USB 权限请求，勾选「默认用于此设备」可免去每次确认。
+
+> 1.1.1 起包名改为 `cn.rkmetter.mobile`（旧版是 `cn.ryken.mobile`）。两者是**两个独立 App**，
+> 可以并存：装了新版不会覆盖旧版，旧版的配置与导出文件也不受影响。
+> 需要注意新版是全新安装，不继承旧版的设置，第一次打开按默认值起。
 
 ### 方式二：从源码构建
 
@@ -146,11 +209,18 @@ android\build.bat
 产物路径：
 
 ```
-android/app/build/outputs/apk/debug/Ryken-Mobile-1.0.0.APK
+android/app/build/outputs/apk/debug/RK-Metter-1.1.1-<构建号>-debug.APK
 ```
 
+> 版本号分两段：`1.1.1` 是发行版本（`build.gradle.kts` 顶部的 `RELEASE_NAME`，人工维护），
+> `<构建号>` 是构建号（每构建一次 +1，存在 `android/build-number.txt`）。
+> 仓库里 `build-number.txt` 当前是 `168`（1.1.1 已发布的那次），所以本地再构建会得到 `169`。
+> 构建号从 110 起算 —— 110 是接手的旧 `versionCode`，**不等于历史构建次数**（那时候没有记过账）。
 > 构建前 `build.sh` / `build.bat` / Gradle 任务会自动把根目录的 `index.html` 与 `assets/`
 > 同步进 `android/app/src/main/assets/www/`。**不要直接改 `www/` 里的文件**，改根目录的源文件。
+
+> 发到 Releases 的正式包由构建脚本改名为 `RK-Metter-1.1.1-168-release.APK`，
+> APK 扩展名一律大写，包名 `cn.rkmetter.mobile`，签名密钥固定在项目私有目录、不随源码分发。
 
 ### 方式三：免编译试用（PC 桥接）
 
@@ -203,16 +273,18 @@ AA | LEN | DATA | CRC16(BE)
 │   └── js/
 │       ├── app.js             主逻辑：页面、记录、导出、固件、设置
 │       ├── chart.js           自绘曲线引擎（曲线 / 测量 / 统计）
+│       ├── export-image.js    导出图片版式（竖 / 横两种版式，纯函数，可离线预览）
 │       ├── ryken-protocol.js  帧解析与 CRC（改协议只动这里）
 │       ├── transport.js       USB ↔ JS 数据泵
 │       └── demo.js            演示 / 离线模拟数据源
 ├── android/                   Android 壳
 │   └── app/src/main/
-│       ├── java/cn/ryken/mobile/
+│       ├── java/cn/rkmetter/mobile/
 │       │   ├── MainActivity.kt     WebView 壳 + 自定义 https 源
 │       │   ├── RykenUsb.kt         USB HID 收发（UsbRequest 异步 URB）
 │       │   ├── RykenBridge.kt      JS ↔ 原生桥（window.Ryken）
-│       │   └── KeepAliveService.kt 前台保活
+│       │   ├── RykenBle.kt         蓝牙链路（1.1.1 起临时停用，类保留不装配）
+│       │   └── KeepAliveService.kt 记录态前台服务（按需启动，无通知权限）
 │       └── assets/                 构建时自动同步的网页副本（勿手改）
 ├── bridge.py                  PC 端 WiFi 桥接服务（免依赖）
 ├── enum_hid.py                枚举 VID/PID

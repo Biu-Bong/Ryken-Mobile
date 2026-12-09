@@ -1,4 +1,4 @@
-package cn.ryken.mobile
+package cn.rkmetter.mobile
 
 import android.content.ContentValues
 import android.content.Context
@@ -33,12 +33,38 @@ class RykenBridge(private val ctx: Context) {
     @JavascriptInterface
     fun platform(): String = "android"
 
+    /**
+     * 系统当前是否深色模式。
+     *
+     * 网页在 <head> 里（样式表生效前）就要知道答案，否则 CSS 的暗色默认值会先画一帧 ——
+     * 系统是亮色时就是「黑闪一下再变白」。WebView 自己的 prefers-color-scheme 跟随
+     * App 主题、不可靠，所以直接读 Configuration 的 uiMode。
+     */
+    @JavascriptInterface
+    fun nightMode(): Boolean = try {
+        (ctx.resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+    } catch (e: Exception) { false }
+
     /** 真实版本号（gradle versionName）。网页顶栏/关于页用它覆盖 HTML 里的硬编码字符串，
      *  防止"bump 了 gradle 忘改 index.html"造成界面版本与 APK 版本漂移（beta22 实际翻过车）。 */
     @JavascriptInterface
     fun version(): String = try {
         ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: ""
     } catch (e: Exception) { "" }
+
+    /**
+     * 构建号（gradle versionCode）。
+     * 关于页显示成 «Ryken Mobile V1.1.0(110) debug» —— 同一个版本号反复出包时，
+     * 只有构建号能分辨装的是哪一版（用户 2026-10-22 要求）。
+     */
+    @JavascriptInterface
+    fun versionCode(): Int = try {
+        val pi = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+        if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode.toInt()
+        else @Suppress("DEPRECATION") pi.versionCode
+    } catch (e: Exception) { 0 }
 
     @JavascriptInterface
     fun status(): String {
@@ -56,6 +82,9 @@ class RykenBridge(private val ctx: Context) {
             o.put("timeouts", RykenUsb.readTimeouts)
             o.put("lastRet", RykenUsb.lastRet)
             o.put("frames", RykenUsb.frameTotal)
+            /* 原生帧队列积压量：网页用它区分「后台期间的数据还在路上」和「真丢了」
+               —— 回前台瞬间 JS 泵还没跑，队列里堆着几分钟的帧，此时算缺口是误报。 */
+            o.put("queued", RykenUsb.queuedFrames)
             o.put("ep", RykenUsb.curEp)
             o.put("lastSend", RykenUsb.lastSendInfo)
             o.put("productSn", RykenUsb.productSn)
@@ -104,6 +133,17 @@ class RykenBridge(private val ctx: Context) {
         }
         return o.toString()
     }
+
+    /**
+     * 原生帧队列积压量（轻量接口）。
+     *
+     * 网页的记录连续性检查每 200ms 问一次「现在队列里还堆着多少帧」，用来区分
+     * 「后台期间的数据还在路上」和「真的丢了」。**必须单独开这个方法**：status() 每次
+     * 都要序列化 diag / sysEvents / frameTimeline 一整坨，200ms 一次的代价太高（实测
+     * 这就是白烧电），这里只读一个 int。
+     */
+    @JavascriptInterface
+    fun queuedFrames(): Int = try { RykenUsb.queuedFrames } catch (_: Exception) { 0 }
 
     /** 触发连接：没授权会弹系统授权框，授权后自动打开 */
     @JavascriptInterface
@@ -254,6 +294,38 @@ class RykenBridge(private val ctx: Context) {
         }
     }
 
+    /** 记录会话开关：原生后台看门狗只在记录中自救（非记录态设备不回流是正常的，不能乱重连） */
+    @JavascriptInterface
+    fun setRecording(on: Boolean) {
+        try { RykenUsb.setRecordingActive(on) } catch (e: Exception) {
+            Log.w("RykenBridge", "setRecording: $e")
+        }
+        /* ★ 按需前台服务（2026-10-24）：开始记录才起服务（记录期 CPU 唤醒锁 + 一条通知），
+           停止记录时让服务自己收尾。JS 侧传的是 `on && !source.demo`：演示模式不读 USB，
+           不持锁也不挂通知。
+           ⚠ 停止**绝不能**直接 `stopService`：如果刚 `startForegroundService` 而服务还没
+           跑完 onCreate 里的 `startForeground`，5 秒后系统会抛
+           `ForegroundServiceDidNotStartInTimeException` 直接把进程杀掉（一加 Android 16 实测，
+           演示模式冷启动必现）。改为发一个 intent，由服务的 onStartCommand 先确保
+           startForeground 已调用、再 stopSelf。 */
+        try {
+            val si = Intent(ctx, KeepAliveService::class.java).putExtra("recording", on)
+            if (on) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(si)
+                else ctx.startService(si)
+            } else {
+                // 服务已在跑才需要收尾；没跑就别白起一次再停（会闪一条通知）
+                if (KeepAliveService.alive) ctx.startService(si)
+            }
+        } catch (e: Exception) {
+            /* 起不来就意味着没有前台服务、也拿不到记录期的 CPU 唤醒锁 → 息屏后 USB 读线程
+               会被系统挂起，那段时间的数据物理丢失。不回滚 recordingActive（看门狗还要靠它
+               自救），但必须留下痕迹，否则用户只看到「记录断了」却查不到原因。 */
+            Log.w("RykenBridge", "前台服务切换失败: $e")
+            try { RykenUsb.addSysEvent("前台服务切换失败（息屏可能断流）: ${e.message}") } catch (_: Exception) {}
+        }
+    }
+
     /** 屏幕常亮（网页设置「屏幕常亮」开关）：窗口 FLAG_KEEP_SCREEN_ON，CPU/屏幕策略由系统管 */
     @JavascriptInterface
     fun setKeepScreenOn(on: Boolean) {
@@ -304,6 +376,31 @@ class RykenBridge(private val ctx: Context) {
        网页侧配套 nativeFetchText()（app.js），Promise 语义，检查更新期间 UI 不再冻结。 */
     private var webViewRef: java.lang.ref.WeakReference<android.webkit.WebView>? = null
     fun bindWebView(w: android.webkit.WebView) { webViewRef = java.lang.ref.WeakReference(w) }
+    /**
+     * 预测性返回：把屏幕左缘 30dp × 200dp 从系统返回手势里排除，
+     * 让 WebView 收到边缘拖拽事件（设置页跟手返回）。
+     * 离开设置二级页时传 false 清掉。
+     */
+    @JavascriptInterface
+    fun setBackGestureExclusion(on: Boolean) {
+        val w = webViewRef?.get() ?: return
+        w.post {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@post
+            try {
+                if (!on) {
+                    w.systemGestureExclusionRects = emptyList<android.graphics.Rect>()
+                    return@post
+                }
+                val d = ctx.resources.displayMetrics.density
+                val wd = (30 * d).toInt()
+                val hh = (200 * d).toInt()
+                val top = ((w.height - hh) / 2).coerceAtLeast(0)
+                w.systemGestureExclusionRects =
+                    listOf(android.graphics.Rect(0, top, wd, top + hh))
+            } catch (_: Exception) {}
+        }
+    }
+
 
     private fun evalJs(js: String) {
         ui.post {
@@ -519,9 +616,12 @@ class RykenBridge(private val ctx: Context) {
         ui.post {
             try {
                 val act = ctx as? android.app.Activity ?: return@post
-                val color = if (light) 0xFFF6F8FB.toInt() else 0xFF080A0F.toInt()
+                // 与 res/values[-night]/colors.xml 的 app_bg 同值（= 网页 CSS --bg）
+                val color = if (light) 0xFFEEF1F6.toInt() else 0xFF080A0F.toInt()
                 act.window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(color))
                 act.window.decorView.background = android.graphics.drawable.ColorDrawable(color)
+                // WebView 自身底色也跟上：页面重载/切页时露出的那层不能还是暗色
+                webViewRef?.get()?.setBackgroundColor(color)
                 if (android.os.Build.VERSION.SDK_INT >= 30) {
                     act.window.insetsController?.setSystemBarsAppearance(
                         if (light) (android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
@@ -576,7 +676,7 @@ class RykenBridge(private val ctx: Context) {
        避免一次性跨 JNI 传十几 MB 的 CSV（20 万行约 16MB）。
 
        落盘位置：
-       - API 29+ → MediaStore 写公共 Download/RYKEN/：免权限，
+       - API 29+ → MediaStore 写公共 Download/RKMetter/：免权限，
          文件管理器 / USB-MTP / 微信都能直接拿到；
        - API 24-28 → 降级到 App 外部私有目录（同样免权限，完整路径由 toast 给出）。
        ⚠ 本段不能用 Kotlin 块注释写带斜杠星号的路径，注释会嵌套、编译报 Unclosed comment。
@@ -595,7 +695,7 @@ class RykenBridge(private val ctx: Context) {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                     put(MediaStore.MediaColumns.MIME_TYPE, mime)
                     put(MediaStore.MediaColumns.RELATIVE_PATH,
-                        Environment.DIRECTORY_DOWNLOADS + "/RYKEN")
+                        Environment.DIRECTORY_DOWNLOADS + "/RKMetter")
                 }
                 val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
                     ?: return ""
@@ -603,9 +703,9 @@ class RykenBridge(private val ctx: Context) {
                 val os = ctx.contentResolver.openOutputStream(uri)
                 if (os == null) { fileAbort(); return "" }
                 outStream = os
-                outPath = "Download/RYKEN/$name"
+                outPath = "Download/RKMetter/$name"
             } else {
-                val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "RYKEN")
+                val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "RKMetter")
                 dir.mkdirs()
                 val f = File(dir, name)
                 outStream = FileOutputStream(f)
@@ -746,8 +846,7 @@ class RykenBridge(private val ctx: Context) {
         }
     }
 
-    /** 当前已授权的目录；空串 = 未授权 */
-    @JavascriptInterface
+    /** 当前已授权的目录；空串 = 未授权 */    @JavascriptInterface
     fun iapFolder(): String = iapTree()?.toString() ?: ""
 
     // ══════ 唤醒锁（一加黑屏根因的软件解法）════════

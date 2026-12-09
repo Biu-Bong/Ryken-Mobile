@@ -173,7 +173,7 @@ export class BaseSource {
 export class AndroidSource extends BaseSource {
   constructor(store, opts = {}) {
     super(store);
-    this.R = window.Ryken;
+    this.R = opts.bridge || window.Ryken;
     this.pollMs = opts.pollMs || 50;      // 20Hz 轮询
     this.timer = null;
     this.t0 = 0;
@@ -198,6 +198,11 @@ export class AndroidSource extends BaseSource {
         this.t0 = 0; this.freezeStore = false; this.live = null;
         this._sessionReset();
         this.running = true;
+        /* ★ 2026-10-24 审核修复：stop() 有意不停泵（曲线冻结、数值继续走），
+           所以「停止→开始」每一轮都会走到这里。原来只 clearInterval(this.retry)
+           就新建 timer，旧泵的句柄被覆盖但仍在跑 —— 每循环一次多一套 50ms 泵，
+           几轮后 CPU 翻倍、界面发卡。 */
+        clearInterval(this.timer);
         clearInterval(this.retry);
         this.timer = setInterval(() => this.pump(), this.pollMs);
       }
@@ -229,6 +234,13 @@ export class AndroidSource extends BaseSource {
       this._sessionReset();
       try { this.R.pollFrames(); } catch {}
       this.running = true;
+      /* ★ 2026-10-24 审核修复：每次「停止→开始」都会走到这里（stop() 只置 running=false
+         和 freezeStore，有意不停泵）。原来不清旧 timer 就新建，句柄被覆盖但旧泵继续跑：
+         N 套 pump 每 50ms 并发（首个把队列取空、其余空转，但 JSON.parse / decodeProto /
+         onRawFrames 里的 status() 序列化都乘 N 倍），N 个 tryConnect 每 2.5s 并发
+         R.connect() —— 正是这份注释上方记录过的「2ms 内两次 openDevice」重连风暴成因。 */
+      clearInterval(this.timer);
+      clearInterval(this.retry);
       this.timer = setInterval(() => this.pump(), this.pollMs);
       // 自动重连：没连接但有设备时反复尝试（覆盖用户后点「允许」、插拔、读流中断等情况）
       this.retry = setInterval(() => this.tryConnect(), 2500);
