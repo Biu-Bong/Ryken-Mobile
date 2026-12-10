@@ -10,11 +10,12 @@
 
 关掉 adb server 的命令不在本脚本范围（只读探测，不做任何写操作）。
 """
+import os
 import subprocess
 import sys
 import time
 
-SN = '192.168.1.100:5555'
+SN = os.environ.get('ADB_SERIAL', '192.168.1.100:5555')   # 用 ADB_SERIAL 覆盖成自己的设备
 
 
 def sh(cmd, timeout=25):

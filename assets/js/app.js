@@ -133,6 +133,11 @@ const DEF = {
   dur: 10,                                // 持续时间（秒）
   sysTime: false,                         // 使用系统时间（默认关，用户 2026-10-11）
   rate: '10SPS',                          // 采样速率（用户 2026-10-13：默认 10SPS；「原生」= 设备原始 ≈125Hz 全收）
+  /* 链路功耗档位（构建 187 新增）：auto = 按采样速率自动选。
+     设备侧采样率是固件写死的（≈166 帧/s），主机改不了；这里改的是**连接间隔**，
+     也就是射频每秒醒多少次：high 67~89 次 / balanced 20~33 次 / low 8~10 次。
+     降档不减数据、不改链路帧率，只增加端到端延迟（low 档 +80~110ms）。 */
+  linkMode: 'auto',                       // auto | high | balanced | low
   /* ── 协议页 / 曲线页 ── */
   pdMask: false,                          // 屏蔽 CRC
   chartMode: 'curve',                     // curve | measure | stat
@@ -147,9 +152,14 @@ const DEF = {
   motion: true,                           // 界面动画（设置页切页/下钻/返回 + Tab 滑动；关掉全部直跳）
   tipHold: 3000,                          // 曲线读数浮层停留时长 ms（0 = 一直显示；默认 3 秒，用户 2026-10-11）
   demo: false,                            // 演示模式（无设备时显示演示数据，Beta19）
-  /* 链路选择（2026-11-12）：usb = 原 USB HID（默认，行为与旧版完全一致）
-     ble = 蓝牙模块（BLE GATT / 经典 SPP）。两者共用同一套帧协议与解码。 */
-  link: 'usb',    // BLE_RELEASE_DISABLED_167: release uses USB only
+  /* 链路选择（2026-12-09 定稿）：固定「自动：有线优先」。
+     不再有蓝牙开关、不再有链路三态选择 —— 打开就搜：
+       插着 USB → 走 USB；没插 → 连蓝牙；两条都断 → 各自自愈重连。
+     保留字段只是为了读旧配置，任何值都按自动处理。 */
+  link: 'auto',
+  /* 多设备：扫到 2 台以上同型号模块时弹窗让用户选，选完记住 MAC（下次直接连）。
+     multiPick=true 表示允许同一台手机同时连多台设备（后续功能预留）。 */
+  multiPick: true,
   updateSrc: 'official',                  // 固件更新源模式：official=官网 | ys=永硕云盘 | custom=自定义
   updateUrl: '',                          // 自定义更新源（updateSrc=custom 时用；任意含版本号的页面 / 直链 txt）
   bufMB: 100,                             // 曲线缓存大小 MB（对标官方上位机：100–1000M，默认 100M ≈ 50SPS 下 6 小时）
@@ -259,9 +269,9 @@ function load() {
     c.cfgV = 15;
     try { localStorage.setItem('ryken.cfg', JSON.stringify(c)); } catch {}
   }
-  // BLE_RELEASE_DISABLED_167: ignore old auto/BLE preferences without resetting other settings.
-  if (c.link !== 'usb') {
-    c.link = 'usb';
+  // 2026-12-09：不再区分链路，旧配置里的 usb/ble 一律归到自动
+  if (c.link !== 'auto') {
+    c.link = 'auto';
     try { localStorage.setItem('ryken.cfg', JSON.stringify(c)); } catch {}
   }
   return c;
@@ -313,6 +323,8 @@ function switchView(v, dir) {
     setTimeout(() => { bigChart._resize(); bigChart.draw(); }, 40);
   }
   if (v === 'live')  { liveChart.follow = true; setTimeout(() => { liveChart._resize(); liveChart.draw(); queueFitPortraitLive(); }, 40); }
+  /* 横幅状态跟着切页走一遍：停止记录后再切到曲线页，横幅也要在（2026-12-09） */
+  syncFrozenBanner();
   /* 切页收起曲线读数浮层 —— 选「一直显示」时尤其必要，否则切回来还挂着上一次的读数 */
   liveChart._clearHover(); bigChart._clearHover();
   const vs = $('#views'); if (vs) vs.scrollTop = 0;
@@ -435,9 +447,79 @@ function applyChartCfg() {
    关闭 = 纯会话相对时间（从 0 起）。两种模式共用同一条相对轴，
    切换时对存量数据 ±wallOff —— **立即生效且时间轴连续**，不用重记。 */
 const RATE_MS = { '1SPS': 1000, '10SPS': 100, '50SPS': 20, '100SPS': 10, 'native': 0 };
+/* 链路功耗档位 → 连接间隔与射频唤醒次数（Android CONNECTION_PRIORITY_*） */
+/* ★ 2026-12-10（构建 192）实机实测（Android 16 / MTU 243 / 模块 RK-X3 Pro）：
+     高性能 = 167.5 帧/s（满速）
+     均衡   = 139~140 帧/s（掉 16%）
+     省电   = 49~50 帧/s（掉 70%）
+   结论要写进 UI：降档不只是多几十毫秒延迟，是连接间隔里塞不下这么多 notify，
+   吞吐会掉。原来那句「数据完整性不受影响」是错的，省电档记原生速率就是丢数据。
+   cap = 该档实测能承载的帧率上限，用来判断「这一档够不够当前记录速率」。 */
+const LINK_MODES = {
+  /* max:true = 物理满速档，没有更上一档可调，linkShortfall 对它一律免检。
+     否则原生速率（167）选高性能时会被 5% 余量判成「贴着上限」。 */
+  high:     { name: '高性能', ms: '11.25~15ms', wake: '67~89 次/s', cap: 167, max: true, hint: '延迟最低，满速承载' },
+  balanced: { name: '均衡',   ms: '30~50ms',    wake: '20~33 次/s', cap: 140, hint: '延迟与耗电折中，掉约 16%' },
+  low:      { name: '省电',   ms: '100~125ms',  wake: '8~10 次/s',  cap: 50,  hint: '射频少 87%，但只承载 50 帧/s' },
+};
+/** 当前记录速率每秒要多少帧（原生 = 跟链路走，按实测满速 167） */
+function _needFps() {
+  const ms = RATE_MS[cfg.rate] ?? 0;
+  return ms <= 0 ? 167 : Math.round(1000 / ms);
+}
+/** auto：在「承载够用」的前提下选最省电的一档。
+    留 5% 余量：实测省电档 49~50 帧/s，50SPS 正好要 50 帧/s，卡在临界点上，
+    不留余量就会时不时掉几帧。所以判据是 need*1.05 <= cap。
+      原生(167) → 只有高性能够
+      100SPS   → 均衡(140) 够
+      50SPS    → 50*1.05=52.5 > 50 → 提到均衡（原来越界，实机会掉帧）
+      10/1SPS  → 省电(50) 够
+    这样自动档永远不会丢数据，手选档才可能踩到承载不足。 */
+function autoLinkMode() {
+  const need = _needFps() * 1.05;
+  if (need > LINK_MODES.balanced.cap) return 'high';
+  if (need > LINK_MODES.low.cap) return 'balanced';
+  return 'low';
+}
+/** 手选档位承载够不够当前记录速率；返回 null 表示够，否则返回一句人话 */
+/* 判据必须和 autoLinkMode() 同一套（留 5% 余量），否则会出现
+   「自动档选了均衡、提示却说省电档够用」这种自相矛盾。
+   两级措辞：差得远叫「会丢数据」，卡在 5% 余量里叫「贴着上限」。 */
+function linkShortfall(mode) {
+  const eff = mode === 'auto' ? autoLinkMode() : mode;
+  const info = LINK_MODES[eff];
+  if (!info || !info.cap || info.max) return null;
+  const need = _needFps();
+  const margin = info.cap / need;
+  if (margin >= 1.05) return null;
+  const why = margin < 1
+    ? info.name + '档只承载 ' + info.cap + ' 帧/s，当前要 ' + need + ' 帧/s，会丢数据'
+    : info.name + '档承载 ' + info.cap + ' 帧/s，扛当前 ' + need + ' 帧/s 贴着上限，往下调一档更稳';
+  return why;
+}
+/** 把当前档位下发到原生。只对蓝牙链路有意义，USB 直接跳过。 */
+/* ★ 2026-12-10（构建 195）：原来 auto 档走原生 tunePriority(decimMs)，原生按
+   decimMs<=20 判 balanced —— 跟 JS 这边 autoLinkMode() 的承载表是两套映射，
+   50SPS 下 JS 说 low、原生给 balanced，界面显示和实际连接间隔对不上。
+   现在一律在 JS 侧解析成具体档位名再下发，原生只负责执行，单一真源。 */
+function syncLinkMode() {
+  const want = cfg.linkMode === 'auto' ? autoLinkMode() : cfg.linkMode;
+  try {
+    window.RykenBle?.setLinkMode?.(want);
+  } catch {}
+  return want;
+}
+/* transport.js 拿不到这个模块作用域，挂一个全局钩子让它能在 start() 时回调 */
+try { window.__syncLinkMode = () => syncLinkMode(); } catch {}
+
 function applyDataPolicy() {
   if (!source) return;
   source.decimMs = RATE_MS[cfg.rate] ?? 0;
+  /* ★ 2026-12-10（构建 187）：把「记录速率」同步到蓝牙射频档位。
+     cfg.linkMode = auto 时按记录速率自动选（native→high，50/100→balanced，10/1→low）；
+     用户手选了 high/balanced/low 就按用户的来。
+     这一步只改连接间隔（射频每秒醒多少次），不影响设备推流速率和数据完整性。 */
+  syncLinkMode();
   const wantSys = !!cfg.sysTime;
   if (wantSys !== source.useSysTime) {
     const n = store.size;
@@ -582,7 +664,9 @@ function updateReadouts() {
   $('#mCc2').textContent  = f.cc2.toFixed(2);
   $('#mDp').textContent   = f.dp.toFixed(2);
   $('#mDm').textContent   = f.dm.toFixed(2);
-  $('#cTemp').textContent = f.temp.toFixed(1);          // 单位独立 <i>（Beta19）
+  /* 温度：10000 是设备「无传感器」哨兵（X3 恒报这个值），显示 — 而不是 10000.0。
+     X3 Pro 有传感器，报真实摄氏度。型号判定也是靠这个值（见 bleModelName）。 */
+  $('#cTemp').textContent = (f.temp === 10000 || f.temp <= 0) ? '—' : f.temp.toFixed(1);
   $('#cBatt').textContent = f.batt > 0 ? Math.round(f.batt) : '—';
   $('#cCap').textContent  = f.cap.toFixed(0);
   $('#cWh').textContent   = f.wh.toFixed(3);
@@ -606,6 +690,8 @@ function updateReadouts() {
   }
   $('#fPoints').textContent = store.size.toLocaleString();
   $('#fBuf').textContent = (store.size * 12 * 8 / 1048576).toFixed(2) + ' MB';
+  /* 横幅要跟着点数变化：停止后第一次拿到数据、或清空后，状态才准 */
+  if (!running) syncFrozenBanner();
 
   // 图例：当前值实时刷新（功率曲线没有专属轴，靠这里读数）
   // ⚠ 位数刻意压到 2 位 —— 曲线栏横向空间紧张（用户反馈"有效数字太多、占地方"）；
@@ -805,6 +891,26 @@ $('#sGrid').addEventListener('change', e => { cfg.grid = e.target.checked; save(
 /* 「记录中」的唯一状态源。按钮文案/样式只在这里改 ——
    以前连接时自动开始记录后，自动停止会偷偷把文案改回「开始记录」而数据还在流，
    看着就是"开关无效"。现在停止是真停（泵送停掉、界面冻结），状态与文案不会再分叉。 */
+/* 停止原因：停止记录后曲线冻结、数值卡还在走 —— 不写清原因就会被当成故障
+   （用户 2026-12-09 报「电压电流功率数据会动，但曲线不动」，实测正是自动停止生效：
+    触发依据=功率、阈值 1W、持续 10s，而当时功率 27W 早已满足……见 setRecording 里的判定修复）。 */
+let _stopReason = '';
+
+/* 「记录已停止」横幅：曲线冻结而数值卡仍在刷新时，必须给一句人话 + 一个续记录按钮。
+   触发条件：不在记录中、且已经有数据（store.size > 0）。空会话不提示（那是还没开始）。 */
+function syncFrozenBanner() {
+  const show = !running && store.size > 0;
+  const why = _stopReason ? _stopReason : '记录已停止';
+  for (const [boxId, txId] of [['liveFrozen', 'liveFrozenTx'], ['bigFrozen', 'bigFrozenTx']]) {
+    const el = document.getElementById(boxId);
+    if (!el) continue;
+    el.hidden = !show;
+    if (!show) continue;
+    const tx = document.getElementById(txId);
+    if (tx) tx.textContent = why + ' · 曲线冻结，数值仍在刷新';
+  }
+}
+
 let running = false;
 function setRecording(on) {
   running = on;
@@ -812,6 +918,9 @@ function setRecording(on) {
   b.classList.toggle('running', on);
   $('#btnRunText').textContent = on ? '停止记录' : '开始记录';
   $('.ri', b).classList.toggle('stop', on);
+  if (on) _stopReason = '';
+  /* 停止时把「曲线为什么不动」明示出来（横幅压在曲线图上，点一下直接续记录） */
+  syncFrozenBanner();
   /* ★ 记录中保持屏幕常亮（发版前修复 2026-10-13）：息屏 → WebView 的 JS 泵被系统节流
      → 原生帧队列（8 分钟）一旦溢出就静默丢数据。默认开着，用户可在设置里关。
      停止记录后恢复成用户自己的「屏幕常亮」设置。 */
@@ -829,7 +938,7 @@ function setRecording(on) {
       window.Ryken.setRecording(on && !(source && source.demo));
     }
   } catch {}
-  if (on) { _recWallStart = Date.now(); _recGapWarned = 0; }
+  if (on) { _recWallStart = Date.now(); _recGapWarned = 0; _trigArmed = false; _trigLastT = -1; trigBelowSince = 0; }
 }
 
 /* 记录连续性监测（发版前新增 2026-10-13）：
@@ -903,6 +1012,9 @@ function clearSessionData({ protocol = false } = {}) {
   if (protocol) pdReset();
   liveChart.follow = true; bigChart.follow = true;
   syncViewButtons();                     // 清零 = 新会话，回到自动模式（但保留跟随/缩放的选择）
+  _stopReason = '';
+  _trigArmed = false; _trigLastT = -1; trigBelowSince = 0;
+  syncFrozenBanner();
   liveChart.draw(); bigChart.draw();
 }
 
@@ -919,6 +1031,17 @@ $('#btnLiveClear').addEventListener('click', () => {
   liveChart.draw();
   toast('已复位');
 });
+/* 横幅上的「继续记录」：直接续上（不清数据），停止原因随之清空 */
+async function resumeRecording() {
+  if (running || !recorder) return;
+  try {
+    await recorder.start();
+    setRecording(true);
+    toast('已继续记录');
+  } catch (e) { toast('继续记录失败：' + e.message, 3000); }
+}
+$('#btnLiveResume')?.addEventListener('click', resumeRecording);
+$('#btnBigResume')?.addEventListener('click', resumeRecording);
 /* 实时曲线系列：三条独立多选，**可同时显示 V+A+W**（2026-10-10 取消互斥）——
    互斥的只是 Y 轴位：功率永远占一个轴，电压/电流里最后筛选的拿第二个轴，
    第三条曲线照画（自己的量程、不渲染轴列）。 */
@@ -1195,6 +1318,7 @@ function applySettingsToDOM() {
   $$('#fTrigBase .seg').forEach(b => b.classList.toggle('is-active', b.dataset.val === cfg.trigBase));
   $('#fTrigUnit').textContent = trigUnitOf(cfg.trigBase);
   $$('#fRate .seg').forEach(b => b.classList.toggle('is-active', b.dataset.val === cfg.rate));
+  syncBleRateSeg();
   val('#sBufMB', cfg.bufMB);
   $('#sBufTime').textContent = bufTimeText();
   applyChartMode(cfg.chartMode || 'curve');
@@ -1236,7 +1360,31 @@ $$('#fRate .seg').forEach(b => b.addEventListener('click', () => {
   $$('#fRate .seg').forEach(x => x.classList.toggle('is-active', x === b));
   cfg.rate = b.dataset.val;
   const bt = $('#sBufTime'); if (bt) bt.textContent = bufTimeText();   // 速率变了，可录时长跟着变
+  syncBleRateSeg();
   save(); applyDataPolicy();
+}));
+
+/* 蓝牙卡里的「记录速率」跟设置页 #fRate 是同一个 cfg.rate，两处必须双向同步 ——
+   否则用户在链路卡里改完，翻到设置页看还是旧值，会以为没生效。 */
+function syncBleRateSeg() {
+  $$('#bleRateSeg .seg').forEach(b => b.classList.toggle('is-active', b.dataset.val === cfg.rate));
+  const ms = RATE_MS[cfg.rate] ?? 0;
+  const hint = ms <= 0 ? '不抽稀 · 每帧都记' : '1 秒留 ' + Math.round(1000 / ms) + ' 个点';
+  const el = document.getElementById('bleRateHint');
+  if (el && el.textContent !== hint) el.textContent = hint;
+}
+$$('#bleRateSeg .seg').forEach(b => b.addEventListener('click', () => {
+  if (cfg.rate === b.dataset.val) return;
+  cfg.rate = b.dataset.val;
+  syncBleRateSeg();
+  $$('#fRate .seg').forEach(x => x.classList.toggle('is-active', x.dataset.val === cfg.rate));
+  const bt = $('#sBufTime'); if (bt) bt.textContent = bufTimeText();
+  save(); applyDataPolicy();
+  /* auto 档下改记录速率会改变自动档位的选择，这里补一条提示，
+     否则用户在「自动」状态下改了速率，不知道射频档位也跟着跳了 */
+  const autoNote = cfg.linkMode === 'auto' ? (' · 自动档→' + (LINK_MODES[autoLinkMode()] || {}).name) : '';
+  toast('记录速率 ' + (cfg.rate === 'native' ? '原生（每帧都记）' : (1000 / (RATE_MS[cfg.rate] || 1000)) + ' 点/秒') + autoNote, 1800);
+  bleUiTick();
 }));
 
 /* 数值输入框：手输也要记住 */
@@ -1275,79 +1423,379 @@ $('#sMotion').addEventListener('change', e => {
 });
 $('#sDemo').addEventListener('change', e => { cfg.demo = e.target.checked; save(); applyDemoMode(); updateSetSummaries(); });
 
-// BLE_RELEASE_DISABLED_167: retained for device testing.
-// /* ══════════ 蓝牙连接（2026-11-12）══════════
-//    只有原生注入了 window.RykenBle 才装配这一块（桌面浏览器 / 旧版 APK 自动跳过）。
-//    链路切换需要重新 boot，所以改完开关直接重载页面 —— 比热切状态机可靠。 */
-// function bleUiTick() {
-//   const B = window.RykenBle;
-//   const el = $('#bleStat');
-//   if (!B || !el) return;
-//   let st = {};
-//   try { st = JSON.parse(B.status() || '{}'); } catch {}
-//   const link = st.link === 'spp' ? '经典串口' : (st.link === 'ble' ? 'BLE' : '未连');
-//   const state = st.connected ? '已连接'
-//     : (st.perm === false ? '待授权' : (st.btOn === false ? '蓝牙未开' : '未连接'));
-//   el.textContent = `${link}｜${state}` + (st.streaming ? '｜收流中' : '')
-//     + (st.connected ? `｜MTU ${st.mtu}｜${Math.round(st.fps || 0)}fps｜帧 ${st.frames || 0}` : '')
-//     + (st.crcBad ? `｜坏CRC ${st.crcBad}` : '')
-//     + (st.crcMode === 'lenient' ? '｜宽松校验' : '')
-//     + (st.resync ? `｜重同步 ${st.resync}` : '')
-//     + (st.addr ? `｜${st.name || ''} ${st.addr}` : '')
-//     + (st.error ? `｜${st.error}` : '');
-//   const list = $('#bleList');
-//   if (list) {
-//     const arr = st.found || [];
-//     list.innerHTML = arr.length
-//       ? arr.map(d => `<button class="btn ghost" data-addr="${d.addr}" style="justify-content:space-between">`
-//         + `<span>${d.likely ? '★ ' : ''}${d.name || '(未命名)'}</span>`
-//         + `<span style="opacity:.6;font-size:.85em">${d.addr} · ${d.rssi}dBm</span></button>`).join('')
-//       : '<div class="hint">点「扫描」找蓝牙模块（模块需先上电）</div>';
-//   }
-// }
+/* ══════════ 链路状态面板（2026-12-10 构建 187 · 方案 A 仪表盘版）══════════
+   上一版（12-09）四格 KPI 同权重：fps 与 MTU、队列并排，看不出该看哪个；
+   而且「速率 167 fps」和顶部「采样速率 10SPS」直接打架 —— 两个不同的量共用一个词。
+   这一版按三级读数分层，并把「链路帧率」和「记录速率」彻底分开命名：
+     ① 头：状态灯 + 型号 + 状态胶囊（胶囊底色吃状态色，不再永远中性灰）
+     ② 主读数：记录速率（大，用户选的那个）/ 链路帧率 + MTU（小，固件定的）
+     ③ 趋势：最近 60 秒链路帧率 sparkline，停流时整块塌成 0
+     ④ 诊断：累计帧 / 队列 / 丢帧率（丢帧率 >0 标黄、>1% 标红）
+     ⑤ 键值：MAC / 固件 / SN / 协议
+     ⑥ 档位：链路功耗四档（自动 / 性能 / 均衡 / 省电），USB 下整块隐藏
+   2 秒刷一次；只在值真变了才写 DOM（这些节点在滚动容器里，每帧重写会拖慢滚动）。 */
+const _bleCache = {};
+function _bleSet(id, txt) {
+  if (_bleCache[id] === txt) return;
+  _bleCache[id] = txt;
+  const el = document.getElementById(id);
+  if (el) el.textContent = txt;
+}
+function _bleNum(v) {
+  if (!isFinite(v) || v <= 0) return '—';
+  if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+  if (v >= 1e4) return (v / 1e3).toFixed(1) + 'k';
+  return String(Math.round(v));
+}
 
-// (function wireBle() {
-//   if (!window.RykenBle) return;
-//   const seg = $('#linkSeg');
-//   if (seg) {
-//     const paint = () => $$('#linkSeg .seg').forEach(b => b.classList.toggle('is-active', b.dataset.l === (cfg.link || 'auto')));
-//     paint();
-//     seg.addEventListener('click', e => {
-//       const b = e.target.closest('.seg');
-//       if (!b || b.dataset.l === cfg.link) return;
-//       cfg.link = b.dataset.l;
-//       save(); paint();
-//       toast(cfg.link === 'auto' ? '已切到自动链路，界面重启中…'
-//         : (cfg.link === 'ble' ? '已钉死蓝牙链路，界面重启中…' : '已钉死 USB 链路，界面重启中…'), 2000);
-//       setTimeout(() => location.reload(), 420);
-//     });
-//   }
-//   $('#btnBleScan')?.addEventListener('click', () => {
-//     if (!window.RykenBle.ensurePerms()) toast('请允许蓝牙权限后重试', 2600);
-//     window.RykenBle.startScan(12000);
-//     toast('正在扫描蓝牙设备…', 2000);
-//     setTimeout(bleUiTick, 600);
-//   });
-//   $('#btnBleConnect')?.addEventListener('click', () => {
-//     window.RykenBle.ensurePerms();
-//     const ok = window.RykenBle.connect('', 'auto');
-//     toast(ok ? '正在连接功率表…' : '连接未发起（看状态行原因）', 2600);
-//   });
-//   $('#btnBleOff')?.addEventListener('click', () => {
-//     window.RykenBle.disconnect();
-//     toast('已断开蓝牙链路', 2000);
-//     bleUiTick();
-//   });
-//   $('#bleList')?.addEventListener('click', e => {
-//     const b = e.target.closest('[data-addr]');
-//     if (!b) return;
-//     window.RykenBle.ensurePerms();
-//     window.RykenBle.connect(b.dataset.addr, 'auto');
-//     toast('正在连接…', 2000);
-//   });
-//   setInterval(bleUiTick, 1200);
-//   bleUiTick();
-// })();
+/* 记录速率 → 每秒点数（「原生」= 不丢，跟链路帧率一致） */
+function _bleRateText(st) {
+  const ms = RATE_MS[cfg.rate] ?? 0;
+  if (ms <= 0) return { n: st.fps ? String(Math.round(st.fps)) : '全收', u: '点/s' };
+  return { n: String(Math.round(1000 / ms)), u: '点/s' };
+}
+
+/* 帧率 sparkline：30 个采样点 × 2 秒一次 = 最近 60 秒 */
+const _bleSpark = [];
+function _bleSparkDraw(fps, on) {
+  const box = document.getElementById('bleSpark');
+  if (!box) return;
+  /* 整块（标题行 + 分隔线 + 柱子）一起收起，不只收柱子 —— 否则停流后会留下
+     一条线和一个「最近 60 秒」的空标题。 */
+  const wrap = box.parentElement;
+  if (!on) {
+    box.classList.add('off');
+    if (wrap && wrap.classList.contains('ble-trend')) wrap.classList.add('off');
+    /* ★ 2026-12-10（构建 195）：停流时清空缓冲。原来只收面板不清数组，
+       停流一小时后重新开始，前 30 根柱子画的还是上一轮的旧高度，
+       看起来像「刚开就掉帧」。 */
+    _bleSpark.length = 0;
+    const pk0 = document.getElementById('bleSparkPeak');
+    if (pk0) pk0.textContent = '最近 60 秒';
+    return;
+  }
+  box.classList.remove('off');
+  if (wrap && wrap.classList.contains('ble-trend')) wrap.classList.remove('off');
+  /* 夹在物理上限内：BLE 链路满速 167 帧/s，超过 180 的读数一定是切换瞬间的
+     脏值（队列回灌 / fps 窗口重算），直接丢弃，别污染标尺和峰值。 */
+  const raw = Math.max(0, Number(fps) || 0);
+  if (raw <= 180) {
+    _bleSpark.push(raw);
+    while (_bleSpark.length > 30) _bleSpark.shift();
+  }
+  /* 纵轴：★ 2026-12-10 实机修。原来按「窗口内峰值」归一，帧率稳在 167 时
+     30 根柱子全是满高，看着像一块装饰色块，什么信息都没有。改成固定标尺：
+     以 200 fps 为满格（本机实测链路峰值 166~167，占 83%），掉到 120 就是 60%，
+     一眼能看出掉没掉。标尺下限 200 而不是死写，是为了将来换固件帧率更高时
+     还能自己撑开 —— max(200, 峰值×1.05)。 */
+  /* ★ 2026-12-10（构建 197）：这里原来直接 Math.max(..._bleSpark) 当峰值。
+     实测踩到过「峰值 212 fps」—— 切档瞬间 status() 还没稳定，采样里混进了
+     一次 200+ 的假值，把标尺一起撑高，后面 30 根柱子全被压成矮块。
+     两处处理：① 采样时夹在物理上限内（链路满速 167，留 8% 给抖动）；
+     ② 峰值用 95 分位而不是最大值，单次毛刺不参与定标。 */
+  const sorted = _bleSpark.slice().sort((a, b) => a - b);
+  const peak = Math.max(1, sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] || 1);
+  const scale = Math.max(200, peak * 1.05);
+  let html = '';
+  for (let i = 0; i < _bleSpark.length; i++) {
+    const v = _bleSpark[i];
+    const h = Math.max(2, Math.min(100, Math.round(v / scale * 100)));
+    /* 低于峰值 60% 的柱子标黄：一眼看出「这段掉帧了」 */
+    const dim = v < peak * 0.6 ? ' class="dim"' : '';
+    html += '<i' + dim + ' style="height:' + h + '%"></i>';
+  }
+  if (box.innerHTML !== html) box.innerHTML = html;
+  /* 标题右侧补一个峰值，让这条线有可读的绝对值 */
+  const pk = document.getElementById('bleSparkPeak');
+  if (pk) {
+    const t = '峰值 ' + Math.round(peak) + ' fps';
+    if (pk.textContent !== t) pk.textContent = t;
+  }
+}
+
+function bleUiTick() {
+  const B = window.RykenBle;
+  const dot = document.getElementById('bleDot');
+  if (!dot) return;                       // 面板不在（旧包/别的页面）
+  if (!B) {
+    /* 没有蓝牙桥 = 只可能是 USB（或浏览器调试环境）。
+       ★ 2026-12-10（构建 187）：原来这一段把 8 格全部写死成「—」——
+       USB 侧明明在算 fps（RykenUsb.kt 的 status() 里就有 "fps"，跟 BLE 同一套算法），
+       界面上却一个字都不显示，用户只能在「原始数据」里翻。
+       现在 USB 也照常填：帧率 / 累计帧 / 队列 / 丢帧率，跟蓝牙同一个卡同一个位置。 */
+    const usb = window.__rykenLink !== 'ble';
+    const R = window.Ryken;
+    let st = {};
+    if (usb && R && R.status) { try { st = JSON.parse(R.status() || '{}'); } catch {} }
+    const live = !!(st.connected && st.streaming);
+    dot.dataset.s = usb ? 'usb' : 'off';
+    _bleSet('bleModel', usb ? (st.productSn ? 'RK-X3 · 有线' : (($('#devName')?.textContent) || '有线连接')) : '未连接');
+    _bleSet('bleLink', usb
+      ? (live ? 'USB 链路 · 正在接收测量帧' : (st.connected ? 'USB 已连接，尚未开始收流' : '走 USB 线，数据由有线链路提供'))
+      : '本机没有蓝牙模块');
+    _bleSet('bleState', usb ? (live ? '收流中' : (st.connected ? '已连接' : '有线')) : '—');
+    const stEl = document.getElementById('bleState');
+    if (stEl) stEl.dataset.s = usb ? (live ? 'on' : 'usb') : 'off';
+    const r = _bleRateText(st);
+    if (_bleCache.__rate !== r.n + r.u) {
+      _bleCache.__rate = r.n + r.u;
+      const el = document.getElementById('bleRate');
+      if (el) el.innerHTML = r.n + '<em>' + r.u + '</em>';
+    }
+    _bleSet('bleFps', live && st.fps ? Math.round(st.fps) + ' fps' : '—');
+    /* USB 没有 MTU/连接间隔，这一格换成分包大小（REPORT_LEN = 65），不是空着 */
+    _bleSet('bleMtu', usb && st.connected ? (st.reportLen || 65) + ' B' : '—');
+    _bleSet('bleFrames', usb && st.connected ? _bleNum(st.measFrames || st.frames) : '—');
+    _bleSet('bleQueued', usb && st.connected ? String(st.queued ?? 0) : '—');
+    /* USB 这里刻意只算读写异常，不套 BLE 那套「帧率缺口」算法：
+       USB HID 是主机轮询拉取，一个 65B report 里打包多帧，st.fps 统计的是
+       「泵每次拿到的帧数折算」，跟 BLE 的 notify 帧率不是同一个量纲。
+       套上去会在原生速率下误报 50% 丢帧。USB 有没有真的少收，看 rw.exc /
+       zeroLen / timeouts 这三项就够。 */
+    const rwBad = Number(st.rw?.exc || 0) + Number(st.rw?.zeroLen || 0) + Number(st.timeouts || 0);
+    const rwTot = Number(st.frames || 0) + rwBad;
+    const dpU = rwTot > 0 ? rwBad / rwTot * 100 : 0;
+    _bleSet('bleDrop', usb && rwTot > 0 ? dpU.toFixed(dpU < 0.1 ? 3 : 2) + '%' : '—');
+    const dEl = document.getElementById('bleDrop');
+    if (dEl) { dEl.classList.toggle('warn', dpU > 0 && dpU <= 1); dEl.classList.toggle('bad', dpU > 1); }
+    _bleSet('bleAddr', usb ? (st.ep || '—') : '—');
+    _bleSet('bleFw', st.fwVersion || '—');
+    _bleSet('bleSn', st.productSn || '—');
+    _bleSet('bleProto', usb && st.connected ? ('USB HID · ' + (st.readMode || 'bulk')) : '—');
+    _bleSparkDraw(st.fps || 0, live);
+    /* USB 下只藏「链路功耗」（连接间隔是 BLE 概念）；「记录速率」两条链路都适用，留着 */
+    document.querySelector('.ble-mode[data-k="power"]')?.classList.add('hide');
+    const foot = document.getElementById('bleHint');
+    if (foot) {
+      const t = usb
+        ? (live ? '有线链路稳定 · 数据由 USB 直接拉取' : '线插上后会自动开始接收')
+        : '本机没有蓝牙模块';
+      if (foot.textContent !== t) foot.textContent = t;
+    }
+    return;
+  }
+  let st = {};
+  try { st = JSON.parse(B.status() || '{}'); } catch {}
+
+  /* ① 状态灯 + 型号 + 一句人话 */
+  let state = 'off', mdl = '未连接', hint = '未检测到模块 · 会自己重试';
+  if (st.connected) {
+    state = st.streaming ? 'on' : 'idle';
+    mdl = st.model === 'RKX3Pro' ? 'RK-X3 Pro'
+        : st.model === 'RKX3' ? 'RK-X3'
+        : (st.name || 'RKX3-BLE');
+    hint = st.streaming ? '蓝牙链路 · 正在接收测量帧' : '蓝牙链路已建立，尚未开始收流';
+    if (!st.handshake || st.handshake !== 'ok') hint = '蓝牙链路已建立 · 握手未完成';
+  } else if (st.connecting) { state = 'wait'; mdl = st.name || '连接中…'; hint = '正在建立 GATT 连接…'; }
+  else if (st.btSupported === false) { state = 'err'; mdl = '本机无蓝牙'; hint = '插 USB 线使用有线链路'; }
+  else if (st.btOn === false) { state = 'err'; mdl = '蓝牙未打开'; hint = '打开蓝牙后会自动连接模块'; }
+  else if (st.perm === false) { state = 'err'; mdl = '待授权'; hint = '需要蓝牙权限才能连接模块'; }
+  else if (st.scanning) { state = 'wait'; mdl = '搜索中…'; hint = '正在搜索 RKX3 模块（约 9 秒）'; }
+  else if (st.error) { state = 'err'; mdl = '连接异常'; hint = String(st.error).slice(0, 80); }
+  dot.dataset.s = state;
+  _bleSet('bleModel', mdl);
+  _bleSet('bleLink', hint);
+  _bleSet('bleState', st.connected ? (st.streaming ? '收流中' : '已连接') : (st.scanning ? '搜索中' : '未连接'));
+  const stEl = document.getElementById('bleState');
+  if (stEl) stEl.dataset.s = state;
+
+  /* ② 主读数：记录速率（大）+ 链路帧率 / MTU（小） */
+  const r = _bleRateText(st);
+  /* 用 innerHTML 是因为大数字后面要跟一个「点/s」小字；数字部分走缓存比对，避免每 2 秒重排 */
+  if (_bleCache.__rate !== r.n + r.u) {
+    _bleCache.__rate = r.n + r.u;
+    const el = document.getElementById('bleRate');
+    if (el) el.innerHTML = r.n + '<em>' + r.u + '</em>';
+  }
+  _bleSet('bleFps', st.connected && st.fps ? Math.round(st.fps) + ' fps' : '—');
+  _bleSet('bleMtu', st.connected && st.mtu ? st.mtu + ' B' : '—');
+
+  /* ③ 趋势 */
+  _bleSparkDraw(st.fps || 0, !!(st.connected && st.streaming));
+
+  /* ④ 诊断三格 */
+  _bleSet('bleFrames', st.connected ? _bleNum(st.measFrames || st.frames) : '—');
+  _bleSet('bleQueued', st.connected ? String(st.queued ?? 0) : '—');
+  /* ★ 2026-12-10（构建 192）：原来「丢帧」只算 CRC 错 + 重同步。实测省电档
+     链路只给 50 帧/s 而记录速率要 167 帧/s，CRC 一个都没错，这一格却显示 0.000%
+     —— 数据实实在在少了七成，界面说没丢。现在按帧率缺口算：
+     链路实收 fps 低于当前档位需求 _needFps() 的部分就是丢的数据。
+     CRC 错依然算进去（取两者大的那个）。 */
+  const bad = Number(st.crcBad || 0) + Number(st.resync || 0);
+  const tot = Number(st.frames || 0) + bad;
+  const dp = tot > 0 ? bad / tot * 100 : 0;
+  const need = _needFps();
+  const got = Number(st.fps || 0);
+  const gap = (st.connected && st.streaming && got > 0 && got < need * 0.95)
+    ? (1 - got / need) * 100 : 0;
+  const drop = Math.max(dp, gap);
+  _bleSet('bleDrop', st.connected && (tot > 0 || gap > 0)
+    ? drop.toFixed(drop < 0.1 ? 3 : (drop < 10 ? 2 : 1)) + '%' : '—');
+  const dEl = document.getElementById('bleDrop');
+  if (dEl) {
+    /* 用 drop 而不是 dp：省电档 CRC 一帧都不错，dp 永远是 0，格子不变红 */
+    dEl.classList.toggle('warn', drop > 0 && drop <= 1);
+    dEl.classList.toggle('bad', drop > 1);
+  }
+
+  /* ⑤ 键值
+     ★ 2026-12-10（构建 204 · B11）：断开后 deviceAddr 不清，这三行仍显示上一台的
+     MAC / 固件 / SN，配上灰掉的状态灯像「连上了但灯坏了」。现在整块降透明度并标「上次」，
+     语义从「这是当前设备」变成「这是上次连的那台」，信息不丢又不误导。 */
+  const kvWrap = document.querySelector('.ble-kv');
+  if (kvWrap) kvWrap.classList.toggle('dim', !st.connected);
+  _bleSet('bleAddrLbl', st.connected ? 'MAC' : '上次 MAC');
+  _bleSet('bleAddr', st.addr || '—');
+  _bleSet('bleFw', st.fwVersion || '—');
+  _bleSet('bleSn', st.productSn || '—');
+  _bleSet('bleProto', st.connected
+    ? `${st.crcMode === 'lenient' ? '宽松 CRC' : '严格 CRC'} · ${st.notifyMode === 'indicate' ? 'indicate' : 'notify'}`
+    : '—');
+
+  /* ⑥ 档位：蓝牙链路上才显示；提示文案跟着实际档位走 */
+  document.querySelector('.ble-mode[data-k="power"]')?.classList.remove('hide');
+  const eff = cfg.linkMode === 'auto' ? autoLinkMode() : cfg.linkMode;
+  const info = LINK_MODES[eff] || LINK_MODES.low;
+  /* 提示里带出这一档实测能承载多少帧/s，并用告警色标出「不够用」 */
+  const short = linkShortfall(cfg.linkMode);
+  const mh = document.getElementById('bleModeHint');
+  if (mh) {
+    /* ★ 2026-12-10（构建 199）：断开后这一行原来还挂着「承载 167 帧/s」，
+       链路都没了还报承载能力，读起来像还连着。断开时换成「未连接，档位待下发」。 */
+    const t = st.connected
+      ? ('承载 ' + info.cap + ' 帧/s · 唤醒 ' + info.wake)
+      : '未连接 · 档位待下发';
+    if (mh.textContent !== t) mh.textContent = t;
+    mh.classList.toggle('warn', st.connected && !!short);
+  }
+  $$('#bleModeSeg .seg').forEach(b => b.classList.toggle('is-active', b.dataset.m === cfg.linkMode));
+
+  /* 底部说明跟着链路走，别再写死一句「有 USB 走有线」 */
+  const foot = document.getElementById('bleHint');
+  if (foot) {
+    const t = st.connected
+      ? (st.crcBad ? `CRC 异常 ${st.crcBad} 帧 · 重同步 ${st.resync || 0} 次` : '链路稳定 · CRC 全部通过')
+      : hint;
+    if (foot.textContent !== t) foot.textContent = t;
+  }
+}
+
+/* 链路功耗档位：点一下立即下发，不等 2 秒轮询。
+   auto = 按记录速率推导（见 autoLinkMode）；其它三档直连原生。 */
+$$('#bleModeSeg .seg').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const m = btn.dataset.m;
+    if (!m || cfg.linkMode === m) return;
+    cfg.linkMode = m;
+    save();
+    const eff = m === 'auto' ? autoLinkMode() : m;
+    try {
+      window.RykenBle?.setLinkMode?.(eff);
+    } catch (e) { toast('档位下发失败：' + e.message, 2400); return; }
+    const info = LINK_MODES[eff] || {};
+    const short = linkShortfall(m);
+    toast(short ? short
+                : (m === 'auto' ? ('已改为自动 · ' + (info.name || '') + '（' + (info.wake || '') + '）')
+                                : ('已切到' + (info.name || m) + ' · 射频唤醒 ' + (info.wake || '') + ' · 承载 ' + info.cap + ' 帧/s')),
+          short ? 3200 : 2200);
+    bleUiTick();
+  });
+});
+
+/* ⋯ 菜单：断开 / 忘记设备收进来，主按钮留给「重连」。
+   纯 CSS + 事件委托实现，不用第三方 sheet，WebView 里也不弹系统控件。 */
+function _bleMoreMenu() {
+  let box = document.getElementById('bleMore');
+  if (box) { box.remove(); return; }
+  box = document.createElement('div');
+  box.id = 'bleMore';
+  box.className = 'ble-more-menu';
+  box.innerHTML = [
+    '<button type="button" data-a="disconnect">断开链路</button>',
+    '<button type="button" data-a="forget">忘记此设备</button>',
+  ].join('');
+  document.querySelector('.ble-acts')?.appendChild(box);
+  box.addEventListener('click', (e) => {
+    const a = e.target?.dataset?.a;
+    if (!a) return;
+    /* ★ 2026-12-10（构建 198）：原来 box.remove() 排在这里 —— 菜单先被删掉，
+       后面那段二次确认的按钮改字、3 秒复位全都作用在已经脱离文档的节点上，
+       等于没写。现在只有「真正要执行动作」的那一刻才删菜单。 */
+    const B = window.RykenBle;
+    if (!B) { toast('当前是有线链路', 2000); return; }
+    if (a === 'disconnect') {
+      box.remove();
+      /* 走 transport 的 userDisconnect：闸上自动重连，否则 2.5 秒后又被拉回来 */
+      try {
+        if (source && source.userDisconnect) source.userDisconnect();
+        else B.disconnect();
+        toast('已断开蓝牙链路 · 自动重连已暂停', 2400);
+      } catch (err) { toast('断开失败：' + err.message, 2400); }
+    } else {
+      /* ★ 2026-12-10（构建 197）：原来这里用 confirm()。WebView 里 confirm 会弹
+         系统原生对话框，把 JS 线程整个卡住 —— 页面上的收流泵、2 秒刷新、趋势柱
+         全部停摆，用户点完「取消」回来发现数据断了十几秒。改成菜单内二次确认：
+         点一次把按钮文字换成「确定忘记？」，3 秒内再点一次才执行。 */
+      if (box.dataset.arm !== '1') {
+        box.dataset.arm = '1';
+        const btn = box.querySelector('[data-a="forget"]');
+        if (btn) btn.textContent = '确定忘记？再点一次';
+        setTimeout(() => {
+          if (box.dataset.arm === '1') {
+            box.dataset.arm = '';
+            if (btn) btn.textContent = '忘记此设备';
+          }
+        }, 3000);
+        return;
+      }
+      box.dataset.arm = '';
+      box.remove();
+      try {
+        /* ★ 2026-12-10（构建 204 · A8）：原生 forget() 会停扫描、清 scanCache、
+           清 prefs 与全部设备身份字段，但前端的 2.5 秒自动重连还活着 ——
+           清完 2.5 秒它又去扫，扫到同一台再连回来，「忘记」等于没忘。
+           这里把 userHeld 闸一起合上，忘了就是忘了，直到用户重新点连接。 */
+        if (source && source.userDisconnect) { source._userHeld = true; }
+        B.forget();
+        _bleCache.bleModel = ''; _bleCache.bleLink = ''; _bleCache.bleState = '';
+        toast('已忘记该设备', 2200);
+      } catch (err) { toast('操作失败：' + err.message, 2400); }
+    }
+    setTimeout(bleUiTick, 600);
+  });
+}
+
+/* 面板要在 USB 链路上也显示（那时 window.RykenBle 可能不存在），所以无条件挂定时器；
+   bleUiTick 自己判断有没有蓝牙桥。面板在设置页里，只在可见时才刷（省电）。 */
+setInterval(() => {
+  if (activeView !== 'set') return;
+  bleUiTick();
+}, 2000);
+bleUiTick();
+
+/* 链路操作按钮：主按钮「重连」吃满 + ⋯ 收次要动作。
+   重连 = 按上次 MAC 直连（没有就扫一轮）；断开 = 只断当前链路，不动记忆；
+   忘记设备 = 清掉 lastAddr，下次要重新扫（忘记时不再额外调 disconnect，
+   forget() 内部已经断过了 —— 原来在外面又调一次 disconnect，等于连断两遍）。 */
+$('#btnBleReconnect')?.addEventListener('click', () => {
+  const B = window.RykenBle;
+  if (!B) { toast('当前是有线链路，无需重连蓝牙', 2200); return; }
+  try {
+    if (source && source.userReconnect) source.userReconnect();
+    else B.autoConnect();
+    toast('正在重连模块…', 1800);
+  } catch (e) { toast('重连失败：' + e.message, 2600); }
+  setTimeout(bleUiTick, 600);
+});
+$('#btnBleMore')?.addEventListener('click', (e) => { e.stopPropagation(); _bleMoreMenu(); });
+/* 点空白处收起 ⋯ 菜单 */
+document.addEventListener('click', (e) => {
+  const box = document.getElementById('bleMore');
+  if (!box) return;
+  if (box.contains(e.target) || e.target?.id === 'btnBleMore') return;
+  box.remove();
+});
+
 /* 曲线读数停留时间：3/5/10/30 秒 / 常驻（data-h="0" = 不自动收起）。
    用分段按钮而不是原生 select —— WebView 里的 select 是系统控件，样式不受控。 */
 function syncTipHoldSeg() {
@@ -2044,6 +2492,17 @@ function stopDemoEngine() {
        启动了、freezeStore 也置回 false，数据确实在入库。用 running 的话，「演示中点停止 →
        插上真机」会变成按钮显示「开始记录」、曲线却在动，而且不持唤醒锁（息屏静默丢数据）。 */
     if (recorder.running) setRecording(true);
+    /* 演示引擎撤掉后，顶栏若还挂着演示设备信息（X3 / 88888888 / 1.20）就换成真机的。
+       真机没连上 → 保持「未检测到设备」，不回填演示值。 */
+    const s3 = source.status();
+    setConn(s3.connected ? 'on' : 'off',
+      s3.connected ? (s3.streaming ? '已连接' : '已连接·空闲') : '未检测到设备',
+      (s3.connected && (s3.device || s3.productSn)) ? {
+        name: devDisplayName(s3, s3.device),
+        sn: s3.productSn || '—',
+        version: s3.fwVersion || '—',
+      } : null);
+    updateAbout();
   });
 }
 function watchRealDevice() {
@@ -2051,12 +2510,24 @@ function watchRealDevice() {
   source.demoWatch = setInterval(() => {
     /* demo 引擎和「真机接管」两态都要轮询：接管态等拔出恢复；用户关开关后退出 */
     if (!source.demo && !source._realTakeover) { stopWatchRealDevice(); return; }
-    let st; try { st = JSON.parse(window.Ryken?.status() || '{}'); } catch { return; }
+    /* ★ 必须问 source（当前实际在用的桥），不能写死 window.Ryken：
+       走蓝牙链路时 window.Ryken 仍是 USB 桥，它的 status 永远 hasDevice=false、connected=false，
+       于是「真机已连接」永远判不出来 —— 演示模式在蓝牙下不会自动让位（用户 2026-12-09 反馈）。 */
+    let st; try { st = source.status(); } catch { return; }
     if (st.connected && !source._realTakeover) {
       source._realTakeover = true;
       stopDemoEngine().then(() => {      // stopDemoEngine 内部已清空演示数据
-        const st = source.status();
-        setConn(st.connected ? 'on' : 'off', st.connected ? '已连接' : '未连接');
+        const s2 = source.status();
+        /* ★ 必须把真机设备信息一起刷上去：演示模式下顶栏被 setConn(DEMO_DEVICE) 写成了
+           「X3 / 88888888 / 1.20」，只传状态不传 dev 的话那三行会一直停在演示值上
+           （用户 2026-12-09 反馈：蓝牙连上后仍显示演示模式）。 */
+        setConn(s2.connected ? 'on' : 'off', s2.connected ? '已连接' : '未连接',
+          s2.device || s2.productSn ? {
+            name: devDisplayName(s2, s2.device),
+            sn: s2.productSn || '—',
+            version: s2.fwVersion || '—',
+          } : null);
+        updateAbout();
         toast('检测到真机已连接，演示模式已暂停（演示数据已清空）', 2600);
       }).catch(() => {});
     } else if (!st.connected && source._realTakeover) {
@@ -2110,6 +2581,11 @@ function updateFootTime() {
 
 /* 自动停止：记录中，触发依据 < 触发阈值 且持续 持续时间 秒 → 自动停止记录 */
 let trigBelowSince = 0;
+/* 自动停止的两个守卫（2026-12-09）：
+   _trigArmed   —— 本次记录里出现过一次 ≥ 阈值才允许计时（否则开头 0W 会立刻触发）
+   _trigLastT   —— 上一拍看到的最新样本时间戳；没推进就说明数据没在流，不计时 */
+let _trigArmed = false;
+let _trigLastT = -1;
 let _statTick = 0;
 setInterval(() => {
   updateFootTime();                               // 曲线时长脚注（200ms 一次，txt 不变则不写 DOM）
@@ -2127,23 +2603,58 @@ setInterval(() => {
   const dur = (parseFloat($('#fDur').value) || 0) * 1000;
   if (thr <= 0 || dur <= 0) { trigBelowSince = 0; return; }
   const key = base === '电压' ? 'vbus' : base === '电流' ? 'ibus' : 'pwr';
-  const v = store.at(store.size - 1, key);
+  /* ★ 2026-12-09 修复「数据在动、曲线不动」的真正根因 —— 自动停止误触发。
+     旧逻辑只看「当前值 < 阈值」：刚点开始记录的那几秒，设备还没吐第一帧测量数据
+     （蓝牙要等握手 + 首个 0x20 帧），store 里存的是 0 V / 0 A → 功率 0 W < 阈值 1 W，
+     计时器一路累到 10 秒 → 自动停止。此后真数据到了，source.live 继续刷新数值卡，
+     但 store 已冻结 → 数值在跳、曲线纹丝不动。用户看到的就是这个现象。
+     两个守卫：
+       ① armed —— 本次记录里**至少出现过一次 ≥ 阈值**才开始计时。语义也更对：
+          「充满后自动停止」不该在还没充上电的时候就停。
+       ② 数据必须真的在推进 —— 最新样本时间戳没变（泵停了/断流）就不累加计时。 */
+  const n = store.size;
+  const lastT = store.at(n - 1, 't');
+  if (lastT === _trigLastT) return;          // 这一拍没有新数据：不计时也不算复位
+  _trigLastT = lastT;
+  const v = store.at(n - 1, key);
+  if (!isFinite(v)) { trigBelowSince = 0; return; }
+  if (v >= thr) {
+    _trigArmed = true;
+    trigBelowSince = 0;
+    return;
+  }
+  if (!_trigArmed) { trigBelowSince = 0; return; }   // 还没上过阈值：不算「掉下来了」
   const now = performance.now();
-  if (v < thr) {
-    if (!trigBelowSince) trigBelowSince = now;
-    if (now - trigBelowSince >= dur) {
-      trigBelowSince = 0;
-      (async () => {
-        try { await recorder.stop(); } catch {}
-        setRecording(false);
-        toast(`已自动停止：${base}低于 ${thr}${$('#fTrigUnit').textContent} 持续 ${dur / 1000}s`, 3200);
-      })();
-    }
-  } else trigBelowSince = 0;
+  if (!trigBelowSince) trigBelowSince = now;
+  if (now - trigBelowSince >= dur) {
+    trigBelowSince = 0;
+    _trigArmed = false;
+    _stopReason = `自动停止：${base}低于 ${thr}${$('#fTrigUnit').textContent} 持续 ${dur / 1000} 秒`;
+    (async () => {
+      try { await recorder.stop(); } catch {}
+      setRecording(false);
+      toast(_stopReason, 3600);
+    })();
+  }
 }, 200);
 
-/* 连接状态胶囊 = 重连入口（顶栏不再放独立按钮）：点一下重新拉起连接 */
+/* 连接状态胶囊 = 重连入口（顶栏不再放独立按钮）：点一下重新拉起连接。
+   ★ 2026-12-10（构建 204 · B2）：原来这里只认 window.Ryken（USB 桥），
+   蓝牙链路上点胶囊走的是 USB 的 reconnect()，断线时提示还是「请确认功率表已插好」——
+   插着蓝牙的人在找 USB 线。现在先看 __rykenLink 是哪根管子，再决定调谁。 */
 $('#connPill').addEventListener('click', () => {
+  const isBle = window.__rykenLink === 'ble';
+  const B = window.RykenBle;
+  if (isBle && B) {
+    toast('正在重连蓝牙模块…', 1600);
+    try {
+      /* 走 source 的 userReconnect：会顺手清掉「手动断开」闸，
+         否则 2.5 秒自动重连还停着，点胶囊也没用。 */
+      if (source && source.userReconnect) source.userReconnect();
+      else B.autoConnect();
+    } catch {}
+    return;
+  }
   if (window.Ryken && window.Ryken.platform && window.Ryken.platform() === 'android') {
     toast('正在重连功率表…');
     setTimeout(() => {
@@ -3740,6 +4251,151 @@ function connectStateText() {
 }
 
 /* ══════════ 连接 ══════════ */
+/* ══════════ 蓝牙型号识别（2026-12-09）══════════
+   广播名一律是 RKX3-BLE，X3 和 X3 Pro 靠广播分不开。
+   官方 1.1.347 的判据（app.js:7278）：X3 没温度传感器，固件恒定上报 10000 这个
+   哨兵值；Pro 有传感器，上报真实摄氏度。所以型号只能等测量帧到了才定。
+   原生已经把结论算好放在 st.model 里（连拍 3 帧才定性），这里直接读。 */
+function bleModelName(st) {
+  if (!st || !st.connected) return null;
+  const m = st.model || '';
+  if (m) return m === 'RKX3Pro' ? 'RK-X3 Pro' : 'RK-X3';
+  /* 原生还没定性时，前端自己按 live 帧的温度兜一层（同一套判据），
+     避免刚连上那 1~2 秒「关于」页显示广播名。 */
+  const f = source?.live || ((store && store.size) ? store.row(store.size - 1) : null);
+  if (f && isFinite(f.temp) && f.temp > 0) {
+    return f.temp < 10000 ? 'RK-X3 Pro' : 'RK-X3';
+  }
+  return null;                            // 还没有测量帧：保留广播名，不硬编型号
+}
+
+/* 设备名统一出口：USB 用描述符 productName，蓝牙用温度判定结果 */
+function devDisplayName(st, dev) {
+  if (dev && dev.productName) return dev.productName;
+  const bm = bleModelName(st);
+  if (bm) return bm;
+  if (st && st.name) return st.name;      // 蓝牙广播名（RKX3-BLE）
+  return st && st.device && st.device.productName ? st.device.productName : 'RK-X3';
+}
+
+/* ══════════ 多设备选择（2026-12-09）══════════
+   扫到 2 台以上同型号模块时不自动连，弹窗列出来让用户挑（名称/MAC/信号）。
+   选完记住 MAC，下次开机直接连这台。用户手动关掉后 60 秒内不再打扰。
+   以后做多设备并行采集，这里会变成「可多选」的入口。 */
+let _blePickTimer = null, _blePickMuteUntil = 0, _blePickShown = 0;
+function watchBlePick(B) {
+  clearInterval(_blePickTimer);
+  _blePickTimer = setInterval(() => {
+    try {
+      if (!B) return;
+      const st = JSON.parse(B.status() || '{}');
+      if (st.connected || st.connecting) return;
+      const list = (st.found || []).filter(d => d.likely);
+      const n = list.length;
+      if (n < 1) return;
+      if (Date.now() < _blePickMuteUntil) return;
+      /* ── 只扫到一台、还没系统配对、也没被「稍后」过 → 先弹配对码（官方 1.1.347 同交互）──
+         配对码是系统层 PIN（部分模块出厂要求配对），不是协议里的握手校验码。
+         配对成功后这台以后就直连，不再弹。 */
+      if (n === 1) {
+        const d = list[0];
+        if (d.addr && !B.bleBonded?.(d.addr) && !B.blePinSkipped?.(d.addr)) {
+          if (!blePinShownAddr || blePinShownAddr !== d.addr) {
+            blePinShownAddr = d.addr;
+            showBlePin(B, d);
+          }
+          return;
+        }
+        return;                     // 唯一一台且已配对：让 autoConnect 自己连，不打扰
+      }
+      /* 多台 → 让用户挑 */
+      if (n === _blePickShown && document.getElementById('blePick')) return;
+      _blePickShown = n;
+      showBlePick(B, list);
+    } catch {}
+  }, 2500);
+}
+
+/* ══════════ 首次连接·配对码（只扫到一台、还没配对时） ══════════
+   官方 1.1.347 的交互：弹「首次连接请输入配对码」，默认 0000，
+   确认 → bleSetPin(按设备存) → bleBond(addr) 发起系统配对 → 900ms 后 connectGatt。
+   个别机型边配对边连会 GATT 133，所以延迟必须留。 */
+let blePinShownAddr = '';
+
+function showBlePin(B, d) {
+  let box = document.getElementById('blePin');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'blePin';
+    box.className = 'ble-pin';
+    document.body.appendChild(box);
+  }
+  const nm = d.name || 'RKX3-BLE';
+  box.innerHTML = [
+    '<div class="bpnl-hd">首次连接请输入配对码</div>',
+    '<div class="bpnl-body">检测到蓝牙模块：<b>' + nm + '</b><br>',
+    '<span class="bpnl-addr">' + (d.addr || '—') + '</span><br>',
+    '<span class="bpnl-tip">每台模块的配对码各不相同，配对成功后这台以后直接连接。</span></div>',
+    '<input id="blePinInput" class="bpnl-input" inputmode="numeric" maxlength="16" value="',
+    (() => { try { return B.blePin?.(d.addr) || '0000'; } catch { return '0000'; } })(),
+    '" />',
+    '<div class="bpnl-btns">',
+    '<button class="bpnl-ok">配对并连接</button>',
+    '<button class="bpnl-skip">稍后</button>',
+    '</div>',
+  ].join('');
+  box.classList.add('on');
+  const inp = box.querySelector('#blePinInput');
+  box.querySelector('.bpnl-skip').onclick = () => {
+    box.classList.remove('on');
+    try { B.blePinSkip?.(d.addr); } catch {}
+    _blePickMuteUntil = Date.now() + 60000;
+    toast('已跳过配对，稍后可下拉重新搜索', 2000);
+  };
+  box.querySelector('.bpnl-ok').onclick = () => {
+    const pin = String(inp?.value || '').replace(/\D/g, '').slice(0, 16) || '0000';
+    box.classList.remove('on');
+    let ok = false;
+    try { ok = !!B.bleBond?.(d.addr); } catch {}
+    try { B.bleSetPin?.(pin, d.addr); } catch {}
+    appLog('首次连接配对码 ' + pin + ' / ' + d.addr + (ok ? '' : '（配对请求未发出）'));
+    toast(ok ? ('正在配对 ' + nm + '…') : '本机未发起配对，直接连接', 2200);
+    /* 等系统配对落地再连，避免 GATT 133 */
+    setTimeout(() => {
+      try { B.connect?.(d.addr, 'ble'); } catch {}
+    }, 900);
+  };
+}
+
+function showBlePick(B, list) {
+  let box = document.getElementById('blePick');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'blePick';
+    box.className = 'ble-pick';
+    document.body.appendChild(box);
+  }
+  box.innerHTML = [
+    '<div class="bp-hd"><b>找到 ' + list.length + ' 台功率表</b>',
+    '<button class="bp-x" data-x="1">×</button></div>',
+    '<div class="bp-sub">选一台连接，之后开机自动连这台</div>',
+    ...list.map(d => '<button class="bp-row" data-addr="' + (d.addr || '') + '" data-name="' + (d.name || '') + '">'
+      + '<span class="bp-nm">' + (d.name || 'RKX3-BLE') + '</span>'
+      + '<span class="bp-mt">' + (d.addr || '—') + ' · ' + (d.rssi | 0) + ' dBm</span></button>'),
+  ].join('');
+  box.classList.add('on');
+  box.onclick = (e) => {
+    const x = e.target.closest('[data-x]');
+    if (x) { box.classList.remove('on'); _blePickMuteUntil = Date.now() + 60000; return; }
+    const r = e.target.closest('[data-addr]');
+    if (!r) return;
+    box.classList.remove('on');
+    _blePickMuteUntil = Date.now() + 600000;
+    try { B.connect(r.dataset.addr, 'ble'); } catch {}
+    toast('正在连接 ' + (r.dataset.name || '功率表') + '…', 2200);
+  };
+}
+
 function setConn(state, text, dev) {
   connected = state === 'on';
   appLog(`连接状态: ${text}`);
@@ -3762,7 +4418,11 @@ function updateAbout() {
   try { st = source?.status?.() || null; } catch {}
   /* 演示模式（且未被真机接管）→ 显示固定假设备信息，避免真机 SN 进截图 */
   const dm = (source?.demo && !source?._realTakeover) ? DEMO_DEVICE : null;
-  set('aboutDevName', dm ? dm.name : (st?.device?.productName || null));
+  /* 型号：蓝牙走温度判定（X3 恒 10000 → RK-X3；真实温度 → RK-X3 Pro），
+     USB 走描述符 productName。拿不到就显示广播名，不硬编。 */
+  const isBle = !!(source && source.R && source.R.__ble);
+  const model = isBle ? bleModelName(st) : null;
+  set('aboutDevName', dm ? dm.name : (model || devDisplayName(st, st?.device)));
   set('aboutSn', dm ? dm.sn : (st?.productSn || null));
   set('aboutFw', dm ? dm.version : (st?.fwVersion || null));
   set('aboutUsb', st?.device ? `${st.device.vidHex || '?'}:${st.device.pidHex || '?'}` : null);
@@ -3813,39 +4473,43 @@ async function boot() {
   setTimeout(queueFitPortraitLive, 700);
 }
 
-// BLE_RELEASE_DISABLED_167: retained for device testing.
-// /* ══════════ 蓝牙桥适配层（2026-11-12）══════════
-//    原生 RykenBle 与 RykenBridge 同名同形，但 connect 需要带参数，
-//    而 AndroidSource 调的是无参 connect() —— 这一步在 JS 侧补齐，
-//    顺带处理"还没有目标设备时自动起一次扫描"。 */
-// function makeBleBridge() {
-//   const B = window.RykenBle;
-//   return {
-//     __ble: true,
-//     platform: () => 'android',
-//     status: () => B.status(),
-//     pollFrames: () => B.pollFrames(),
-//     queuedFrames: () => { try { return B.queuedFrames(); } catch { return 0; } },
-//     sniff: () => B.status(),
-//     linkInfo: () => B.linkInfo(),
-//     connect: () => {
-//       let st = {};
-//       try { st = JSON.parse(B.status() || '{}'); } catch {}
-//       if (!st.addr) { try { B.startScan(8000); } catch {} }
-//       return B.connect('', 'auto');
-//     },
-//     connectTo: (addr, type) => B.connect(addr, type || 'auto'),
-//     disconnect: () => B.disconnect(),
-//     startStream: () => B.startStream(),
-//     stopStream: () => B.stopStream(),
-//     sendReport: (hex) => B.sendReport(hex),
-//     protoListen: (on, type) => B.protoListen(on, type ?? 0),
-//     ensurePerms: () => B.ensurePerms(),
-//     startScan: (ms) => B.startScan(ms),
-//     scanResults: () => B.scanResults(),
-//     forget: () => B.forget(),
-//   };
-// }
+/* ══════════ 蓝牙桥适配层（2026-12-09 恢复并改自动）══════════
+   原生 RykenBle 与 RykenBridge 同名同形，但 connect 需要带参数，
+   而 AndroidSource 调的是无参 connect() —— 这一步在 JS 侧补齐。
+   不再有开关：connect() 就是「按上次 MAC 连，没有就扫一轮自动连」。 */
+function makeBleBridge() {
+  const B = window.RykenBle;
+  return {
+    __ble: true,
+    platform: () => 'android',
+    status: () => B.status(),
+    pollFrames: () => B.pollFrames(),
+    queuedFrames: () => { try { return B.queuedFrames(); } catch { return 0; } },
+    sniff: () => B.status(),
+    linkInfo: () => B.linkInfo(),
+    /* autoConnect：有历史 MAC 秒连；没有就扫 9 秒，扫到唯一一台自动连 */
+    connect: () => { try { return B.autoConnect(); } catch { return false; } },
+    connectTo: (addr, type) => B.connect(addr, type || 'ble'),
+    autoConnect: () => { try { return B.autoConnect(); } catch { return false; } },
+    likelyCount: () => { try { return B.likelyCount(); } catch { return 0; } },
+    disconnect: () => B.disconnect(),
+    startStream: () => B.startStream(),
+    stopStream: () => B.stopStream(),
+    sendReport: (hex) => B.sendReport(hex),
+    protoListen: (on, type) => B.protoListen(on, type ?? 0),
+    ensurePerms: () => B.ensurePerms(),
+    startScan: (ms) => B.startScan(ms),
+    scanResults: () => B.scanResults(),
+    forget: () => B.forget(),
+    /* 首次连接配对码（系统 PIN）：官方 1.1.347 同交互 */
+    bleBond: (addr) => { try { return B.bleBond(addr); } catch { return false; } },
+    bleBonded: (addr) => { try { return B.bleBonded(addr); } catch { return false; } },
+    blePin: (addr) => { try { return B.blePin(addr); } catch { return '0000'; } },
+    bleSetPin: (pin, addr) => { try { B.bleSetPin(pin, addr); } catch {} },
+    blePinSkip: (addr) => { try { B.blePinSkip(addr); } catch {} },
+    blePinSkipped: (addr) => { try { return B.blePinSkipped(addr); } catch { return false; } },
+  };
+}
 
 async function bootAndroid() {
   // 系统栏高度：insets 回调早于 JS 就绪，这里主动补查一次
@@ -3853,26 +4517,25 @@ async function bootAndroid() {
     const sb = JSON.parse(window.Ryken.sysbars() || '{}');
     applySysBars(sb.top, sb.nav, sb.left, sb.right);
   } catch {}
-  // BLE_RELEASE_DISABLED_167: original link selection retained below.
-  //   /* ★ 链路选择（2026-11-12）：cfg.link 三态 ——
-  //      'usb' 只走 USB、'ble' 只走蓝牙、'auto' 有线优先：
-  //      开机先看 USB 插没插，插着就直连；拔线后由下面的看门狗切到蓝牙。
-  //      两个桥的接口同名同形，AndroidSource / 解码 / 曲线 / 统计 / CSV 全不用改。 */
-  //   /* window.__forceUsb 是排障开关：置 true 后自动模式按「USB 已插入」处理，
-  //      没带线也能验证有线分支（只在当前页面生效，不写配置）。 */
-  //   const autoLink = () => {
-  //     try {
-  //       if (window.__forceUsb || sessionStorage.getItem('ryken.forceUsb') === '1') return true;
-  //     } catch {}
-  //     try { return !!JSON.parse((window.Ryken?.status?.() || '{}')).hasDevice; } catch { return false; }
-  //   };
-  //   const useBle = !!window.RykenBle
-  //     && (cfg.link === 'ble' || (cfg.link === 'auto' && !autoLink()));
-  //   const bridge = useBle ? makeBleBridge() : window.Ryken;
-  const bridge = window.Ryken; // USB only, including upgrades with old BLE preferences.
+  /* ★ 链路选择（2026-12-09 定稿）：打开就搜，有有线走有线、没有就连蓝牙。
+     - USB 插着 → 用 USB 桥，蓝牙这边完全不碰（不扫描、不占资源）
+     - USB 没插 → 用蓝牙桥，原生 autoConnect 自己扫自己连
+     - 两边都会自愈：USB 掉了 RykenUsb 自己重连；蓝牙掉了原生看门狗 30s 重连
+     两个桥接口同名同形，AndroidSource / 解码 / 曲线 / 统计 / CSV 全不用改。 */
+  /* window.__forceUsb 是排障开关：置 true 后按「USB 已插入」处理，
+     没带线也能验证有线分支（只在当前页面生效，不写配置）。 */
+  const autoLink = () => {
+    try {
+      if (window.__forceUsb || sessionStorage.getItem('ryken.forceUsb') === '1') return true;
+    } catch {}
+    try { return !!JSON.parse((window.Ryken?.status?.() || '{}')).hasDevice; } catch { return false; }
+  };
+  const hasBle = !!window.RykenBle;
+  const useBle = hasBle && !autoLink();
+  const bridge = useBle ? makeBleBridge() : window.Ryken;
   window.__rykenBridge = bridge;           // 协议页「开闸」等零散调用统一走这里
   const as = new AndroidSource(store, { bridge });
-  as.link = 'usb'; // BLE_RELEASE_DISABLED_167
+  as.link = useBle ? 'ble' : 'usb';
   window.__rykenLink = as.link;            // 调试/排障：当前实际走的是哪根管子
   as.decode = (hex, t, rawT) => decodeFrame(hex, t, rawT);   // rawT：原始时间戳，容量/能量积分器用它判会话连续（切换系统时间不打断积分）
   as.decodeProto = (hex) => decodeProtocolFrame(hex);   // PD 报文 / 文本事件（协议事件帧）
@@ -3881,74 +4544,63 @@ async function bootAndroid() {
   recorder = new Recorder(as, store);
   applyDataPolicy();
 
-  // BLE_RELEASE_DISABLED_167: retained for device testing.
-  //   /* ★ 蓝牙兜底（2026-11-12）：选了蓝牙链路，但手机这边根本不具备条件
-  //      （没有适配器 / 蓝牙没打开 / 权限没给）12 秒后自动退回 USB 并重载一次 ——
-  //      否则开关一开、手边没有蓝牙模块，整个界面就空着，用户会以为 App 坏了。
-  //      只是「暂时还没连上」不算，模块晚点上电照样能连。每次会话只退一次。 */
-  //   if (cfg.link === 'ble' && useBle) {
-  //     setTimeout(() => {
-  //       try {
-  //         const st = as.status();
-  //         if (st.connected) { sessionStorage.removeItem('ryken.bleFallback'); return; }
-  //         const unusable = st.btSupported === false || st.btOn === false || st.perm === false;
-  //         if (!unusable) return;
-  //         if (sessionStorage.getItem('ryken.bleFallback')) return;
-  //         sessionStorage.setItem('ryken.bleFallback', '1');
-  //         cfg.link = 'usb'; save(); location.reload();
-  //       } catch {}
-  //     }, 12000);
-  //   } else if (useBle) {
-  //     /* 自动模式下不做「改配置」这种事：只提醒一次，用户插线或开蓝牙就恢复 */
-  //     setTimeout(() => {
-  //       try {
-  //         const st = as.status();
-  //         if (st.connected) return;
-  //         if (st.btSupported === false || st.btOn === false || st.perm === false) {
-  //           toast('未接 USB，蓝牙也不可用：插线，或打开蓝牙后进设置连接模块', 3600);
-  //         }
-  //       } catch {}
-  //     }, 9000);
-  //   }
+  /* ★ 蓝牙自动连接（2026-12-09）：不走开关，选了蓝牙桥就立刻开始找。
+     原生 autoConnect：有历史 MAC 秒连；没有就扫 9 秒，扫到唯一一台自动连；
+     扫到多台等前端弹窗让用户选（见下面 watchBlePick）。 */
+  if (useBle) {
+    const B = window.RykenBle;
+    try { B.ensurePerms(); } catch {}
+    setTimeout(() => {
+      try {
+        const st0 = as.status();
+        if (st0.connected) return;
+        if (st0.btSupported === false) { toast('本机没有蓝牙，插 USB 线使用', 3200); return; }
+        if (st0.btOn === false) { toast('蓝牙没打开：打开后自动连接模块', 3200); return; }
+        if (st0.perm === false) { toast('需要蓝牙权限才能连接模块', 3200); return; }
+        B.autoConnect();
+      } catch (e) { appLog('蓝牙自动连接失败: ' + e.message); }
+    }, 300);
+    watchBlePick(B);
+  }
 
-  //   /* ★ 自动链路看门狗（2026-11-12）：只在 'auto' 下工作 ——
-  //      插上 USB → 切回有线；拔线连续 3 次采样（约 4.5 s）都没有 USB 设备、
-  //      而且以前配过蓝牙模块（记住过 MAC）→ 切到蓝牙。
-  //      切换靠重载完成：两条链路共用同一套帧，代价只是中间丢几秒。
-  //      会话内最多切 8 次，防止线头接触不良把页面刷成幻灯片。 */
-  //   if (cfg.link === 'auto') {
-  //     let missUsb = 0, switching = false;
-  //     const bump = () => {
-  //       const n = +(sessionStorage.getItem('ryken.autoSw') || 0);
-  //       if (n >= 8) return false;
-  //       sessionStorage.setItem('ryken.autoSw', String(n + 1));
-  //       return true;
-  //     };
-  //     const go = (msg) => {
-  //       if (switching) return;
-  //       switching = true;
-  //       toast(msg, 1600);
-  //       setTimeout(() => location.reload(), 600);
-  //     };
-  //     setInterval(() => {
-  //       if (switching) return;
-  //       const usb = autoLink();
-  //       if (usb && as.link === 'ble') { if (bump()) go('检测到 USB，切回有线链路…'); return; }
-  //       if (!usb && as.link === 'usb') {
-  //         if (++missUsb < 3) return;
-  //         let saved = '';
-  //         try { saved = window.__bleSaved || window.RykenBle?.lastAddr?.() || ''; } catch {}
-  //         if (saved && bump()) go('USB 已断开，切到蓝牙链路…');
-  //         return;
-  //       }
-  //       missUsb = 0;
-  //     }, 1500);
-  //   }
+  /* ★ 有线/蓝牙自动切换（2026-12-09）：
+     插上线 → 切回有线；拔线连续 3 次采样（约 4.5 s）都没 USB、且连过蓝牙 → 切蓝牙。
+     切换靠重载完成：两条链路共用同一套帧，代价只是中间丢几秒。
+     会话内最多切 8 次，防接触不良把页面刷成幻灯片。 */
+  {
+    let missUsb = 0, switching = false;
+    const bump = () => {
+      const n = +(sessionStorage.getItem('ryken.autoSw') || 0);
+      if (n >= 8) return false;
+      sessionStorage.setItem('ryken.autoSw', String(n + 1));
+      return true;
+    };
+    const go = (msg) => {
+      if (switching) return;
+      switching = true;
+      toast(msg, 1600);
+      setTimeout(() => location.reload(), 600);
+    };
+    setInterval(() => {
+      if (switching) return;
+      const usb = autoLink();
+      if (usb && as.link === 'ble') { if (bump()) go('检测到 USB，切回有线链路…'); return; }
+      if (!usb && as.link === 'usb') {
+        if (!hasBle) return;
+        if (++missUsb < 3) return;
+        let saved = '';
+        try { saved = window.__bleSaved || window.RykenBle?.lastAddr?.() || ''; } catch {}
+        if (saved && bump()) go('USB 已断开，切到蓝牙链路…');
+        return;
+      }
+      missUsb = 0;
+    }, 1500);
+  }
 
   const st = as.status();
   if (st.device) {
     setConn(st.connected ? 'on' : 'off', st.connected ? '已连接' : '待连接', {
-      name: st.device.productName || 'RK-X3',
+      name: devDisplayName(st, st.device),
       sn: st.productSn || '—',
       version: st.fwVersion || "—",
     });
@@ -3980,7 +4632,7 @@ async function bootAndroid() {
     if (!s.productSn) return;
     snFixed = true;
     setConn('on', s.streaming ? '已连接' : '已连接·空闲', s.device
-      ? { name: s.device.productName || 'RK-X3', sn: s.productSn || '—', version: s.fwVersion || '—' } : null);
+      ? { name: devDisplayName(s, s.device), sn: s.productSn || '—', version: s.fwVersion || '—' } : null);
   };
 
   // 主进程连接状态变化时回调
@@ -3990,7 +4642,7 @@ async function bootAndroid() {
     const s = as.status();
     setConn(conn ? 'on' : 'off',
       conn ? (streaming ? '已连接' : '已连接·空闲') : '未连接',
-      s.device ? { name: s.device.productName || 'RK-X3', sn: s.productSn || '—', version: s.fwVersion || '—' } : null);
+      s.device ? { name: devDisplayName(s, s.device), sn: s.productSn || '—', version: s.fwVersion || '—' } : null);
   };
 
   applyDemoMode();                       // 上次会话开着演示模式 → 启动后自动接管
@@ -4003,7 +4655,7 @@ async function probeBridge() {
     await bs.start();
     await source?.stop();
     source = bs;
-    source.onDevice = (d) => setConn('on', d.product || 'RK-X3', d);
+    source.onDevice = (d) => setConn('on', d.product || devDisplayName(source.status(), d), d);
     recorder = new Recorder(bs, store);
     applyDataPolicy();
     await recorder.start();

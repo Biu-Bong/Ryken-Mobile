@@ -22,7 +22,7 @@ tasks.named("preBuild") { dependsOn("syncWeb") }
    ⚠ 只在真构建（assemble/bundle/package/install）时递增：单纯 sync、tasks
      不涨号，否则 IDE 每同步一次编号就乱跳。
    ══════════════════════════════════════════════════════════════════ */
-val RELEASE_NAME = "1.1.1"
+val RELEASE_NAME = "1.1.2"
 val buildNoFile = rootProject.file("build-number.txt")
 val isBuilding = gradle.startParameter.taskNames.any { t ->
     listOf("assemble", "bundle", "package", "install").any { k -> t.contains(k, ignoreCase = true) }

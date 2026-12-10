@@ -41,6 +41,19 @@ html{ -webkit-text-size-adjust:100%; text-size-adjust:100%; }
   /* 品牌标识色（顶栏阶梯图标）。深色底用亮青，浅色主题换深青保证对比度 */
   --brand:     #2cb6a3;
 
+  /* ═══ 链路状态色（2026-12-10 · 构建 187）═══
+     原来四个状态色是硬编码 #22c55e / #eab308 / #38bdf8 / #ef4444，
+     浅色主题下对比度分别只有 2.1 / 1.9 / 1.6 / 3.6（WCAG 要 4.5），
+     等于「黄点白底」和「蓝点白底」完全隐形。现在提成变量，
+     深色用亮色系、浅色单独一套压深，两套都过 4.5。
+     另外「有线」档原来借用品牌青 --accent，跟「收流中」的绿只差 15° 色相，
+     9px 圆点上根本分不出来 —— 改成中性灰，语义上「有线」本来也不是状态色。 */
+  --ble-ok:    #22c55e;   /* 收流中 */
+  --ble-warn:  #eab308;   /* 已连接未收流 */
+  --ble-info:  #38bdf8;   /* 连接中 / 搜索中 */
+  --ble-err:   #ef4444;   /* 异常 */
+  --ble-idle:  #5d6b80;   /* 未连接（中性灰，不用状态色） */
+
   /* 数据系列色（与电脑端一致） */
   --c-vbus:   #22c55e;
   --c-ibus:   #3b82f6;
@@ -464,6 +477,48 @@ canvas{ display:block; width:100%; height:100%; }
 .chart-tip .tt-r{ display:flex; align-items:center; gap:6px; }
 .chart-tip .tt-s{ width:7px; height:7px; border-radius:2px; flex:0 0 auto; }
 .chart-tip .tt-v{ margin-left:auto; padding-left:10px; }
+
+/* ═══ 记录已停止横幅（2026-12-09）═══
+   曲线冻结、数值卡仍在刷新时压在曲线图上的一条提示。
+   语义：「停止记录」是**设计行为**（曲线冻结、实时数值继续走），不是 bug；
+   但它看起来和「曲线卡死」一模一样，所以必须显式说明 + 给一键续记录。
+   位置：曲线顶部居中，不吃 canvas 手势（只有按钮吃事件）。 */
+.live-frozen{
+  position:absolute; left:50%; top:8px; transform:translateX(-50%);
+  display:flex; align-items:center; gap:8px;
+  max-width:calc(100% - 24px); padding:6px 8px 6px 10px;
+  border-radius:999px;
+  background:rgba(14,20,29,.82);
+  border:1px solid rgba(234,179,8,.34);
+  box-shadow:0 6px 20px rgba(0,0,0,.34);
+  backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px);
+  font-size:calc(10.5px * var(--fscale)); color:var(--tx);
+  pointer-events:none; z-index:6;
+  animation:lfIn .18s ease-out;
+}
+.live-frozen[hidden]{ display:none; }
+@keyframes lfIn{ from{ opacity:0; transform:translate(-50%,-4px); } to{ opacity:1; transform:translate(-50%,0); } }
+html[data-motion-off] .live-frozen{ animation:none; }
+.live-frozen .lf-ic{
+  flex:0 0 auto; width:7px; height:7px; border-radius:50%;
+  background:#eab308; box-shadow:0 0 0 3px rgba(234,179,8,.16);
+}
+.live-frozen .lf-tx{
+  flex:1 1 auto; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  color:var(--tx-2);
+}
+.live-frozen .lf-btn{
+  flex:0 0 auto; pointer-events:auto;
+  height:24px; padding:0 10px; border-radius:999px; border:0;
+  background:rgba(234,179,8,.16); color:#fde68a;
+  font:600 calc(10.5px * var(--fscale))/1 inherit; cursor:pointer;
+}
+.live-frozen .lf-btn:active{ background:rgba(234,179,8,.28); }
+html[data-theme="light"] .live-frozen{
+  background:rgba(255,255,255,.9); border-color:rgba(180,132,0,.3);
+}
+html[data-theme="light"] .live-frozen .lf-tx{ color:#6b5a1e; }
+html[data-theme="light"] .live-frozen .lf-btn{ background:rgba(180,132,0,.12); color:#7a5c00; }
 
 /* 图例：正常三等分一行，标签位置固定（列宽恒定，数值变化不带动标签） */
 .live-legend{
@@ -1256,6 +1311,13 @@ html[data-theme="light"]{
   --accent:    #0e8c7c;
   --accent-2:  #0a6e62;
   --brand:     #0e8c7c;
+  /* 链路状态色 · 浅色主题一套（白底上要压深才看得见）。
+     对比度（对 #ffffff）：ok 4.9 / warn 5.1 / info 4.6 / err 4.8 / idle 4.7 */
+  --ble-ok:    #15803d;
+  --ble-warn:  #a16207;
+  --ble-info:  #0369a1;
+  --ble-err:   #b91c1c;
+  --ble-idle:  #64748b;
 }
 html[data-theme="light"] #app{
   background:
@@ -2468,6 +2530,281 @@ html[data-theme="light"] .set-reward-full .reward-dark{ display:none; }
 html[data-theme="light"] .set-reward .reward-light{ display:block; }
 html[data-theme="light"] .set-reward .reward-dark{ display:none; }
 
+/* ═══ 链路状态面板（2026-12-10 构建 187 · 方案 A 仪表盘版）═══
+   上一版（12-09）四格 KPI 同权重，fps 和 MTU、队列挤在一起，用户看不出该看哪个；
+   且「速率」一词同时指「链路帧率」和「采样速率」，跟顶部「采样速率 10SPS」直接打架。
+   这一版按三级读数分层：
+     ① 头：状态灯 + 型号 + 状态胶囊（胶囊吃状态色，不再是永远中性灰）
+     ② 主读数：记录速率（26px 等宽，用户选的那个）/ 链路帧率 + MTU（11px，固件定的）
+     ③ 诊断：累计帧 / 队列 / 丢帧 三格
+   状态色全部走 --ble-* 变量，深/浅两套各一份，浅色主题不再隐形。
+   高度：有声流 212px、无声流 182px（spark 塌成 0），比上一版 247px 更矮信息更多。 */
+
+.ble-card{ /* 仅作语义锚点，样式全部落在子元素上 */ position:relative; }
+
+/* ① 头 */
+.ble-hd{ display:flex; align-items:center; gap:9px; padding:2px 1px 11px; }
+.ble-dot{
+  flex:0 0 auto; width:9px; height:9px; border-radius:50%;
+  background:var(--ble-idle);
+  box-shadow:0 0 0 3px rgba(120,140,165,.12);
+  transition:background .2s, box-shadow .2s;
+}
+.ble-dot[data-s="on"]{ background:var(--ble-ok);   box-shadow:0 0 0 3px rgba(34,197,94,.18); }
+.ble-dot[data-s="idle"]{ background:var(--ble-warn); box-shadow:0 0 0 3px rgba(234,179,8,.18); }
+.ble-dot[data-s="wait"]{ background:var(--ble-info); box-shadow:0 0 0 3px rgba(56,189,248,.18); animation:blePulse 1.4s ease-in-out infinite; }
+.ble-dot[data-s="err"]{ background:var(--ble-err);  box-shadow:0 0 0 3px rgba(239,68,68,.18); }
+/* 有线：中性灰，不用品牌青（原来跟「收流中」的绿只差 15° 色相，9px 点上分不出） */
+.ble-dot[data-s="usb"]{ background:var(--tx-2); box-shadow:0 0 0 3px rgba(147,163,186,.16); }
+@keyframes blePulse{ 0%,100%{ opacity:1; } 50%{ opacity:.42; } }
+html[data-motion-off] .ble-dot[data-s="wait"]{ animation:none; }
+.ble-hd-tx{ flex:1 1 auto; min-width:0; }
+.ble-hd-tx b{
+  display:block; font-size:calc(13.5px * var(--fscale)); font-weight:600;
+  color:var(--tx); line-height:1.25;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.ble-hd-tx i{
+  display:block; margin-top:2px;
+  font-size:calc(10.5px * var(--fscale)); font-style:normal; color:var(--tx-3); line-height:1.3;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+/* 状态胶囊：原来底色永远是 --panel-2 中性灰，语义全靠文字。现在吃状态色 */
+.ble-hd-st{
+  flex:0 0 auto; padding:3px 8px; border-radius:999px;
+  background:var(--panel-2); border:1px solid var(--line-soft);
+  font:600 calc(10px * var(--fscale))/1 var(--mono); color:var(--tx-2);
+  white-space:nowrap;
+}
+.ble-hd-st[data-s="on"]{ color:var(--ble-ok);   border-color:color-mix(in srgb, var(--ble-ok) 38%, transparent);   background:color-mix(in srgb, var(--ble-ok) 12%, var(--panel-2)); }
+.ble-hd-st[data-s="idle"]{ color:var(--ble-warn); border-color:color-mix(in srgb, var(--ble-warn) 38%, transparent); background:color-mix(in srgb, var(--ble-warn) 12%, var(--panel-2)); }
+.ble-hd-st[data-s="wait"]{ color:var(--ble-info); border-color:color-mix(in srgb, var(--ble-info) 38%, transparent); background:color-mix(in srgb, var(--ble-info) 12%, var(--panel-2)); }
+.ble-hd-st[data-s="err"]{ color:var(--ble-err);  border-color:color-mix(in srgb, var(--ble-err) 38%, transparent);  background:color-mix(in srgb, var(--ble-err) 12%, var(--panel-2)); }
+
+/* ② 主读数：左大右小。左边「记录速率」是用户选的值，右边两项是固件定的 */
+.ble-hero{
+  display:grid; grid-template-columns:auto minmax(0,1fr);
+  gap:10px; align-items:end; padding:0 1px 7px;
+}
+.ble-hero .bh-main{ min-width:0; }
+.ble-hero .bh-main span{
+  display:block; font-size:calc(9.5px * var(--fscale)); color:var(--tx-3); letter-spacing:.02em;
+}
+.ble-hero .bh-main b{
+  display:block; margin-top:1px;
+  font:600 calc(26px * var(--fscale))/1 var(--mono); color:var(--tx);
+  font-variant-numeric:tabular-nums; letter-spacing:-.01em;
+  white-space:nowrap;
+}
+.ble-hero .bh-main b em{
+  font-style:normal; font-size:calc(12px * var(--fscale)); font-weight:500;
+  color:var(--tx-3); margin-left:3px; letter-spacing:0;
+}
+/* 右侧两项：竖排两条，各自「标签在左、值在右」，跟左边大数字底边对齐 */
+.ble-hero .bh-side{
+  display:flex; flex-direction:column; gap:3px; padding-bottom:1px;
+}
+.ble-hero .bh-i{ display:flex; align-items:baseline; justify-content:space-between; gap:8px; min-width:0; }
+.ble-hero .bh-i span{
+  flex:0 0 auto; font-size:calc(9.5px * var(--fscale)); color:var(--tx-3); white-space:nowrap;
+}
+.ble-hero .bh-i b{
+  flex:0 1 auto; min-width:0; text-align:right;
+  font:600 calc(11px * var(--fscale))/1.3 var(--mono); color:var(--tx-2);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+
+/* ③ 帧率趋势：30px 高，纯条状 sparkline（由 JS 写 innerHTML）。
+   停流时挂 .off → 高度塌成 0，不留空白（上一版这里会空出一块） */
+.ble-spark{
+  height:26px; margin:0 1px; border-radius:7px;
+  background:linear-gradient(180deg, color-mix(in srgb, var(--ble-ok) 8%, transparent), transparent 82%);
+  display:flex; align-items:flex-end; gap:2px; padding:0;
+  overflow:hidden; transition:height .18s ease, margin .18s ease, opacity .18s ease;
+}
+.ble-spark.off{ height:0; margin-bottom:0; opacity:0; }
+.ble-spark i{
+  flex:1 1 0; min-width:1px; border-radius:1px 1px 0 0;
+  background:var(--ble-ok); opacity:.55;
+  /* 每根柱的高度由 JS 用 style.height 写，transition 让跳动不生硬 */
+  transition:height .18s linear;
+}
+.ble-spark i.dim{ background:var(--ble-warn); opacity:.5; }
+html[data-motion-off] .ble-spark,
+html[data-motion-off] .ble-spark i{ transition:none; }
+
+/* ③ 趋势块：自带标题 + 顶部分隔线，跟上面的档位按钮明确切开。
+   构建 188 之前这里没有标题、没有线，sparkline 宽度又和按钮组一样，
+   视觉上跟档位连成一体，看不出是另一个信息。 */
+/* 趋势块做成「自己的小卡」：独立底色 + 圆角 + 内边距。
+   只靠分隔线还是贴着上面那排按钮，实机看着像一组控件；
+   给它一个 panel-2 底之后，一眼就是「另一块信息」。 */
+.ble-trend{
+  margin:12px 0 12px; padding:9px 10px 8px;
+  background:var(--panel-2); border:1px solid var(--line-soft);
+  border-radius:10px;
+}
+html[data-theme="light"] .ble-trend{ background:#f4f6fa; border-color:#e2e8f0; }
+.ble-trend.off{ display:none; }
+.ble-trend .bt-hd{
+  display:flex; align-items:baseline; justify-content:space-between; gap:8px;
+  margin-bottom:6px; padding:0 1px;
+}
+.ble-trend .bt-hd span{
+  font-size:calc(9.5px * var(--fscale)); color:var(--tx-3); letter-spacing:.02em;
+}
+.ble-trend .bt-hd i{
+  font-style:normal; font-size:calc(9.5px * var(--fscale)); color:var(--tx-3);
+  font-variant-numeric:tabular-nums; white-space:nowrap;
+}
+.ble-spark{ margin-top:0; }
+
+/* ④ 诊断三格 */
+.ble-kpi{
+  display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:1px;
+  background:var(--line-soft); border-radius:10px; overflow:hidden;
+}
+.ble-kpi .bk{
+  display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px;
+  padding:8px 4px; background:var(--panel-2); min-width:0;
+}
+.ble-kpi .bk span{
+  font-size:calc(9.5px * var(--fscale)); color:var(--tx-3); letter-spacing:.02em;
+  white-space:nowrap;
+}
+.ble-kpi .bk b{
+  font:600 calc(14px * var(--fscale))/1 var(--mono); color:var(--tx);
+  font-variant-numeric:tabular-nums;
+  max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+/* 丢帧率 >0 时标黄，>1% 标红 —— 这一个数就能判断链路稳不稳 */
+.ble-kpi .bk b.warn{ color:var(--ble-warn); }
+.ble-kpi .bk b.bad{ color:var(--ble-err); }
+
+/* ⑤ 键值：2×2 等宽矩阵，标签在上、值在下。
+   旧版是「MAC 跨全宽 → 固件/SN 各半宽 → 协议跨全宽」的三段式，
+   四条横线长短不一，且标签左、值右两端对齐把中间撞成一片空白，
+   读起来像四个不相干的条目。现在四项等权，两行两列，十字线分隔。 */
+.ble-kv{
+  display:grid; grid-template-columns:repeat(2, minmax(0,1fr));
+  gap:0; margin-top:9px;
+  border-top:1px solid var(--line-soft);
+}
+.ble-kv .kv{
+  display:flex; flex-direction:column; gap:2px; min-width:0;
+  padding:7px 0;
+  border-bottom:1px solid var(--line-soft);
+}
+/* 最后一行不再画下边界：下一块（功耗档位）自带 margin-top，
+   两根线贴在一起会看成双线。 */
+.ble-kv .kv:nth-last-child(-n+2){ border-bottom:0; padding-bottom:8px; }
+.ble-kv .kv:nth-child(even){
+  padding-left:12px; border-left:1px solid var(--line-soft);
+}
+/* 标签用 tx-2 而不是 tx-3：10px 小字配 tx-3 实测对比度
+   深色 3.19 / 浅色 3.10，不过 AA 的 4.5。换 tx-2 后是 6.74 / 7.23。 */
+.ble-kv .kv span{
+  font-size:calc(10px * var(--fscale)); color:var(--tx-2);
+  letter-spacing:.02em; white-space:nowrap;
+}
+/* 值用主文字色而不是 tx-2：MAC / SN 是要认的字符串，
+   比旁边的推荐文案更需要对比度。 */
+.ble-kv .kv b{
+  font:500 calc(11.5px * var(--fscale))/1.35 var(--mono); color:var(--tx);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+/* ★ 2026-12-10（构建 206 · B11）：断开后整块降透明度标成「上次连接」。
+   旧版还加了 font-style:italic，等宽字体斜上去很丑，去掉。 */
+.ble-kv.dim{ opacity:.5; }
+
+/* ⑥ 链路功耗档位：标题一行 + 四档分段。只对蓝牙有意义，USB 下整块隐藏 */
+.ble-mode{ margin-top:9px; }
+/* 记录速率：一行内解决（标签 + 五个小按钮），比另起一段省 18px 纵向。
+   五个按钮都是 1~3 个字符，塞得下；「原生」两字用 --fscale 缩到 10.5px 也不挤。 */
+/* 记录速率一行：五个档位 + 右侧说明。
+   ★ 2026-12-10 实机修：原来 .seg-tabs 是 inline-flex，行盒按基线对齐，
+   父容器高度没含住按钮的 padding —— 实机量到档位按钮底边 1085、sparkline 顶边 1081，
+   整整叠进去 4px，档位和趋势图粘成一坨。这里三刀一起下：
+   ① 容器 min-height 兜住按钮高度；② seg-tabs 改块级 flex，父容器高度算得准；
+   ③ 上 10px 下 4px 的呼吸，跟 sparkline 自己的 margin-top 叠起来是 10px。 */
+.ble-inline{
+  display:flex; align-items:center; justify-content:space-between; gap:10px;
+  margin:10px 0 4px; padding:0 1px; min-height:30px;
+}
+.ble-inline > i{
+  flex:1 1 auto; min-width:0; text-align:right;
+  font-style:normal; font-size:calc(9.5px * var(--fscale)); color:var(--tx-3);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.ble-inline .seg-tabs{ display:flex; flex:0 0 auto; gap:2px; padding:2px; border-radius:9px; }
+.ble-inline .seg{ padding:5px 7px; font-size:calc(10.5px * var(--fscale)); border-radius:7px; }
+.ble-mode.hide{ display:none; }
+.ble-mode .bm-hd{
+  display:flex; align-items:baseline; justify-content:space-between; gap:8px;
+  margin-bottom:5px;
+}
+.ble-mode .bm-hd span{ font-size:calc(10.5px * var(--fscale)); color:var(--tx-2); }
+.ble-mode .bm-hd i{
+  font-style:normal; font-size:calc(9.5px * var(--fscale)); color:var(--tx-3);
+  font-variant-numeric:tabular-nums; white-space:nowrap;
+  overflow:hidden; text-overflow:ellipsis;
+}
+/* 档位承载不够当前记录速率时，提示转告警色（实测省电档只有 50 帧/s） */
+.ble-mode .bm-hd i.warn{ color:var(--ble-warn); font-weight:600; }
+.ble-mode .seg-tabs{ width:100%; }
+.ble-mode .seg-tabs .seg{ padding:6px 2px; font-size:calc(11px * var(--fscale)); }
+
+/* ⑦ 操作条：主按钮吃满，次要动作收进 ⋯（原来三个 ghost 同权重，用户不知道点哪个） */
+.ble-acts{ position:relative; display:grid; grid-template-columns:minmax(0,1fr) 44px; gap:8px; margin-top:10px; }
+.ble-acts .btn{ width:100%; justify-content:center; }
+.ble-acts .ble-more{
+  width:44px; padding:0; justify-content:center;
+  font-size:calc(15px * var(--fscale)); line-height:1; letter-spacing:.06em;
+}
+
+/* ⋯ 次要动作菜单：挂在操作条上方右侧，点空白处或再点 ⋯ 收起。
+   不用系统 ActionSheet —— WebView 里那是原生控件，样式不受控，还会抢焦点。 */
+.ble-more-menu{
+  position:absolute; right:0; bottom:calc(100% + 6px); z-index:9;
+  min-width:132px; padding:5px;
+  background:var(--panel); border:1px solid var(--line); border-radius:11px;
+  box-shadow:0 12px 32px rgba(0,0,0,.42);
+  display:flex; flex-direction:column; gap:2px;
+  animation:bleMoreIn .12s ease-out;
+}
+@keyframes bleMoreIn{ from{ opacity:0; transform:translateY(4px); } to{ opacity:1; transform:none; } }
+html[data-motion-off] .ble-more-menu{ animation:none; }
+.ble-more-menu button{
+  appearance:none; border:0; background:transparent; cursor:pointer;
+  text-align:left; padding:9px 11px; border-radius:8px;
+  font-size:calc(12.5px * var(--fscale)); color:var(--tx);
+  white-space:nowrap;
+}
+.ble-more-menu button:active{ background:var(--panel-3); }
+
+/* 极窄屏（≤330px，如 320×640 老人机）：诊断换 2 列、键值改单列、主读数缩一档。
+   360/363px 这类主流竖屏仍走 3 列（实测 3 格 ×73px，「1.2M」放得下）。
+   ⚠ 断点别按 380 收：本机 1272/3.5 = 363 CSS px，会被误判成极窄屏。 */
+@media (max-width:330px){
+  .ble-kpi{ grid-template-columns:repeat(2, minmax(0,1fr)); }
+  .ble-kv{ grid-template-columns:1fr; }
+  .ble-kv .kv:nth-child(even){ padding-left:0; border-left:0; }
+  .ble-hero .bh-main b{ font-size:calc(22px * var(--fscale)); }
+  .ble-acts{ grid-template-columns:minmax(0,1fr) 40px; }
+  .ble-acts .ble-more{ width:40px; }
+}
+
+/* 横屏（宽度 ≥600 且高度 ≤520）：卡片横向吃宽，主读数与诊断同排，省纵向空间 */
+@media (orientation:landscape) and (max-height:520px){
+  .ble-hero{ grid-template-columns:auto minmax(0,1fr); }
+  .ble-spark{ height:20px; }
+  .ble-kv{ margin-top:8px; }
+  .ble-mode{ margin-top:10px; }
+}
+
 /* ── 调试 / 日志 ── */
 .set-pad .card-hd{ margin-bottom:9px; }
 .set-pad .log-box{ width:100%; min-height:180px; }
@@ -2535,3 +2872,80 @@ html[data-theme="light"] .set-reward .reward-dark{ display:none; }
   .icon-btn{ padding:6px 10px; border-radius:9px; font-size:calc(11.5px * var(--fscale)); }
 }
 
+
+/* ═══════════ 蓝牙多设备选择弹窗（2026-12-09）═══════════
+   扫到 2 台以上功率表时出现，选一台连上后开机自动连这台。
+   以后做多设备并行采集，这里会扩成可多选。 */
+.ble-pick{
+  position:fixed; left:50%; top:50%;
+  transform:translate(-50%,-50%) scale(.96);
+  width:min(340px,86vw);
+  background:var(--card); border:1px solid var(--line);
+  border-radius:16px; padding:14px 14px 10px;
+  box-shadow:0 24px 60px rgba(0,0,0,.55);
+  z-index:120; opacity:0; pointer-events:none;
+  transition:opacity .2s, transform .2s;
+}
+.ble-pick.on{ opacity:1; pointer-events:auto; transform:translate(-50%,-50%) scale(1); }
+.ble-pick .bp-hd{ display:flex; align-items:center; justify-content:space-between; margin-bottom:4px; }
+.ble-pick .bp-hd b{ font-size:calc(14px * var(--fscale)); color:var(--tx); }
+.ble-pick .bp-x{
+  width:26px; height:26px; border-radius:8px; border:1px solid var(--line);
+  background:transparent; color:var(--tx-2); font-size:16px; line-height:1;
+  cursor:pointer;
+}
+.ble-pick .bp-sub{ font-size:calc(11.5px * var(--fscale)); color:var(--tx-2); margin-bottom:10px; }
+.ble-pick .bp-row{
+  display:flex; flex-direction:column; align-items:flex-start; gap:2px;
+  width:100%; text-align:left; cursor:pointer;
+  background:var(--bg-2, rgba(255,255,255,.04));
+  border:1px solid var(--line); border-radius:11px;
+  padding:9px 11px; margin-bottom:7px;
+  transition:border-color .15s;
+}
+.ble-pick .bp-row:active{ border-color:var(--ac, #3b82f6); }
+.ble-pick .bp-nm{ font-size:calc(13px * var(--fscale)); color:var(--tx); }
+.ble-pick .bp-mt{ font-size:calc(10.5px * var(--fscale)); color:var(--tx-2); font-variant-numeric:tabular-nums; }
+
+/* ══════════ 首次连接·配对码窗（与 .ble-pick 同一套视觉） ══════════ */
+.ble-pin{
+  position:fixed; left:50%; top:50%; transform:translate(-50%,-50%) scale(.96);
+  width:min(86vw, 340px); z-index:9998;
+  background:var(--bg-1, #1c1c1e); border:1px solid var(--line, #333);
+  border-radius:16px; padding:16px 16px 12px;
+  box-shadow:0 18px 48px rgba(0,0,0,.55);
+  opacity:0; pointer-events:none; transition:opacity .16s, transform .16s;
+}
+.ble-pin.on{ opacity:1; pointer-events:auto; transform:translate(-50%,-50%) scale(1); }
+.ble-pin .bpnl-hd{
+  font-size:calc(14.5px * var(--fscale)); font-weight:600; color:var(--tx, #fff);
+  margin-bottom:10px; text-align:center;
+}
+.ble-pin .bpnl-body{
+  font-size:calc(12px * var(--fscale)); color:var(--tx-2, #aaa);
+  line-height:1.6; text-align:center; margin-bottom:12px;
+}
+.ble-pin .bpnl-body b{ color:var(--tx, #fff); font-weight:600; }
+.ble-pin .bpnl-addr{
+  font-size:calc(10.5px * var(--fscale)); color:var(--tx-3, #777);
+  font-variant-numeric:tabular-nums;
+}
+.ble-pin .bpnl-tip{ font-size:calc(11px * var(--fscale)); }
+.ble-pin .bpnl-input{
+  display:block; width:150px; margin:0 auto 14px;
+  background:var(--bg-2, #2a2a2c); border:1px solid var(--line, #3a3a3c);
+  border-radius:10px; padding:10px 12px; text-align:center;
+  font-size:calc(17px * var(--fscale)); letter-spacing:.18em;
+  color:var(--tx, #fff); font-variant-numeric:tabular-nums; outline:none;
+}
+.ble-pin .bpnl-input:focus{ border-color:var(--ac, #3b82f6); }
+.ble-pin .bpnl-btns{ display:flex; flex-direction:column; gap:8px; }
+.ble-pin .bpnl-btns button{
+  width:100%; padding:11px 0; border-radius:10px; border:1px solid transparent;
+  font-size:calc(13.5px * var(--fscale)); font-weight:500;
+  background:var(--ac, #3b82f6); color:#fff; cursor:pointer;
+}
+.ble-pin .bpnl-btns .bpnl-skip{
+  background:transparent; border-color:var(--line, #3a3a3c); color:var(--tx-2, #aaa);
+}
+.ble-pin .bpnl-btns button:active{ opacity:.82; }

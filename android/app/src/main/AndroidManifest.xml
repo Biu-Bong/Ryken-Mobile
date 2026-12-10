@@ -3,8 +3,8 @@
 
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
 
-    <!-- ★ 蓝牙链路（2026-11-12）：可选管道，与 USB 并列；没蓝牙的手机照常只用 USB，
-         所以 required=false —— 否则 Play/安装器会认为不支持无蓝牙机型。 -->
+    <!-- ★ 蓝牙链路（2026-12-09 恢复自动连接）：开机即扫，有 USB 走 USB、没有就连蓝牙。
+         没蓝牙的手机照常只用 USB，所以 required=false —— 否则安装器会认为不支持无蓝牙机型。 -->
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <!-- Android 11 及以下：老权限模型 -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />

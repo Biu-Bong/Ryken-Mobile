@@ -80,7 +80,7 @@ window.addEventListener('unhandledrejection', function (e) {
         <i>固件</i><b id="devVer">—</b>
       </button>
       <!-- 软件版本号：文本由 boot() 从 #appVer 同步，保持单一来源 -->
-      <span class="tb-i tb-ver" id="tbVer">v1.1.1</span>
+      <span class="tb-i tb-ver" id="tbVer">v1.1.2</span>
       <span class="tb-i ti ti-model"><i>型号</i><b id="devName">—</b></span>
       <span class="tb-i ti ti-sn"><i>SN</i><b id="devSn">—</b></span>
     </div>
@@ -150,6 +150,13 @@ window.addEventListener('unhandledrejection', function (e) {
         <div class="chart-wrap live-chart" id="liveChartWrap">
           <canvas id="liveChart"></canvas>
           <div class="chart-tip" id="liveTip"></div>
+          <!-- 记录停止横幅（2026-12-09）：曲线冻结、数值卡继续刷新时，必须明示原因，
+               否则看上去就是「数据在动、曲线不动」的故障。点一下直接续记录。 -->
+          <div class="live-frozen" id="liveFrozen" hidden>
+            <span class="lf-ic"></span>
+            <span class="lf-tx" id="liveFrozenTx">记录已停止 · 曲线冻结</span>
+            <button class="lf-btn" id="btnLiveResume" type="button">继续记录</button>
+          </div>
         </div>
         <div class="live-legend" id="liveLegend"></div>
       </div>
@@ -235,6 +242,12 @@ window.addEventListener('unhandledrejection', function (e) {
         <div class="chart-wrap full-chart" id="bigChartWrap">
           <canvas id="bigChart"></canvas>
           <div class="chart-tip" id="bigTip"></div>
+          <!-- 曲线页同样会冻结（停止记录后不再入库），横幅复用同一套文案与动作 -->
+          <div class="live-frozen" id="bigFrozen" hidden>
+            <span class="lf-ic"></span>
+            <span class="lf-tx" id="bigFrozenTx">记录已停止 · 曲线冻结</span>
+            <button class="lf-btn" id="btnBigResume" type="button">继续记录</button>
+          </div>
           <!-- 测量面板（复刻官方「测量」）：悬浮在曲线图上（与统计窗同配置：底 50%、标题栏 80%、可拖）。
                pointer-events:none —— 只有标题栏吃事件，图上手势不被挡 -->
           <div class="measure-panel" id="measurePanel"></div>
@@ -399,8 +412,8 @@ window.addEventListener('unhandledrejection', function (e) {
                       <div class="set-row">
                         <span class="set-tx">
                           <b>版本与更新</b>
-                          <span class="ver-line"><i id="aboutVer">V1.1.1</i><span class="ver-tag" id="appNew"></span></span>
-                          <span id="appVer" hidden>v1.1.1</span>
+                          <span class="ver-line"><i id="aboutVer">V1.1.2</i><span class="ver-tag" id="appNew"></span></span>
+                          <span id="appVer" hidden>v1.1.2</span>
                         </span>
                         <button class="set-mini" type="button" id="btnAppUpdate">检查更新</button>
                       </div>
@@ -615,25 +628,103 @@ window.addEventListener('unhandledrejection', function (e) {
 
             <!-- ⑩ 调试面板 -->
             <section class="set-page" data-page="debug">
-              <!-- BLE_RELEASE_DISABLED_167: restore after hardware validation.
-              <div class="set-sec">蓝牙连接（可选链路）</div>
-              <div class="set-card set-pad">
-                <div class="set-row"><span class="set-tx"><b>链路选择</b><i>自动 = 插着 USB 走 USB、拔线切蓝牙；也可钉死其中一种（切换时界面自动重启）</i></span></div>
-                <span class="seg-tabs" id="linkSeg">
-                  <button class="seg" data-l="auto">自动</button>
-                  <button class="seg" data-l="usb">有线</button>
-                  <button class="seg" data-l="ble">蓝牙</button>
-                </span>
-                <div class="action-bar" style="margin-top:10px">
-                  <button class="btn ghost" id="btnBleScan">扫描</button>
-                  <button class="btn ghost" id="btnBleConnect">连接</button>
-                  <button class="btn ghost" id="btnBleOff">断开</button>
+              <!-- ═══ 链路（2026-12-10 构建 187 · 方案 A 仪表盘版）═══
+                   上一版（12-09）是「状态灯 + 四格 KPI + 键值 + 三等分按钮」，
+                   信息全但主次不分：fps 和 MTU、队列同权重，用户看不出该看哪个；
+                   「速率」这一个词同时指「链路帧率」和「采样速率」，必然打架。
+                   这一版按「一级读数 / 二级诊断 / 三级参数」分三层：
+                     ① 头：状态灯（7 态色）+ 型号 + 状态胶囊（吃状态色）
+                     ② 主读数：记录速率（大，用户选的那个）+ 链路帧率 / MTU（小，并排）
+                     ③ 趋势：30px 帧率 sparkline，停流时高度塌成 0 不留空白
+                     ④ 诊断三格：帧数 / 队列 / 丢帧率（队列常年 0-5 的假指标已换掉）
+                     ⑤ 键值：MAC / 固件 / SN / 协议
+                     ⑥ 档位：链路功耗档位分段（自动 / 性能 / 均衡 / 省电）
+                     ⑦ 操作：主按钮吃满 + ⋯ 收次要动作
+                   仍是**只读自动连接**语义，不放扫描开关。 -->
+              <div class="set-sec">链路</div>
+              <div class="set-card set-pad ble-card">
+                <div class="ble-hd">
+                  <span class="ble-dot" id="bleDot" data-s="off"></span>
+                  <span class="ble-hd-tx">
+                    <b id="bleModel">未连接</b>
+                    <i id="bleLink">没有检测到功率表，会自己重试</i>
+                  </span>
+                  <span class="ble-hd-st" id="bleState" data-s="off">—</span>
                 </div>
-                <div class="dbg-stat" id="bleStat">—</div>
-                <div id="bleList" style="display:flex;flex-direction:column;gap:6px;margin-top:8px"></div>
-                <p class="hint">自动模式：开机先看 USB，插着就直连；拔线（连续 4～5 秒没有 USB 设备）且之前连过蓝牙模块时，自动切到蓝牙。两条链路跑的是同一套帧和命令，切换只丢中间那几秒。蓝牙用法：模块上电 → 「扫描」→ 点列表里的设备；连上后自动发 INFO/START/1Hz 心跳，与 USB 完全相同。</p>
+
+                <!-- ② 主读数：左边大数字是「记录速率」（用户选的），右边小字是「链路帧率」（固件决定） -->
+                <div class="ble-hero">
+                  <div class="bh-main">
+                    <span>记录速率</span>
+                    <b id="bleRate">—</b>
+                  </div>
+                  <div class="bh-side">
+                    <div class="bh-i"><span>链路帧率</span><b id="bleFps">—</b></div>
+                    <div class="bh-i"><span>MTU</span><b id="bleMtu">—</b></div>
+                  </div>
+                </div>
+
+                <!-- 记录速率档位：紧跟主读数，不带「记录速率」四个字（上面那一行已经说了），
+                     右边小字直接说清这一档意味着什么 -->
+                <div class="ble-inline">
+                  <span class="seg-tabs mini" id="bleRateSeg">
+                    <button class="seg" type="button" data-val="1SPS">1</button>
+                    <button class="seg is-active" type="button" data-val="10SPS">10</button>
+                    <button class="seg" type="button" data-val="50SPS">50</button>
+                    <button class="seg" type="button" data-val="100SPS">100</button>
+                    <button class="seg" type="button" data-val="native">原生</button>
+                  </span>
+                  <i id="bleRateHint">1 秒留 10 个点</i>
+                </div>
+                <!-- ③ 趋势：最近 60 秒链路帧率。
+                     ★ 2026-12-10 实机修：原来这一条光秃秃跟在档位按钮下面，宽度又跟按钮组一样，
+                     视觉上跟档位连成一体，看不出是「另一个信息」。现在给它自己的标题行 +
+                     一条分隔线，明确切成第三段；停流时整块（含标题和线）一起消失。 -->
+                <div class="ble-trend">
+                  <div class="bt-hd"><span>链路帧率</span><i id="bleSparkPeak">最近 60 秒</i></div>
+                  <div class="ble-spark" id="bleSpark"><i></i></div>
+                </div>
+
+                <!-- ④ 诊断三格 -->
+                <div class="ble-kpi">
+                  <div class="bk"><span>累计帧</span><b id="bleFrames">—</b></div>
+                  <div class="bk"><span>队列</span><b id="bleQueued">—</b></div>
+                  <div class="bk"><span>丢帧</span><b id="bleDrop">—</b></div>
+                </div>
+
+                <!-- ⑤ 键值 -->
+                <div class="ble-kv">
+                  <!-- 上排 = 设备身份（MAC / SN），下排 = 通信版本（固件 / 协议）。
+                       原来按 MAC·固件 / SN·协议 排，四个值混着两类语义，扫一眼分不出哪两个是一组。 -->
+                  <div class="kv"><span id="bleAddrLbl">MAC</span><b id="bleAddr">—</b></div>
+                  <div class="kv"><span>SN</span><b id="bleSn">—</b></div>
+                  <div class="kv"><span>固件</span><b id="bleFw">—</b></div>
+                  <div class="kv"><span>协议</span><b id="bleProto">—</b></div>
+                </div>
+
+                <!-- ⑥ 两个档位：上面一行管「记多少点」，下面一块管「射频醒几次」。
+                     记录速率改不了设备推流（固件写死 ≈166 帧/s），只决定 JS 侧留多少；
+                     链路功耗改不了帧率，只改连接间隔。手机上真正省电的是下面那一排。 -->
+                <div class="ble-mode" data-k="power">
+                  <div class="bm-hd">
+                    <span>链路功耗</span>
+                    <i id="bleModeHint">射频唤醒 8~10 次/s</i>
+                  </div>
+                  <div class="seg-tabs mini" id="bleModeSeg">
+                    <button class="seg is-active" type="button" data-m="auto">自动</button>
+                    <button class="seg" type="button" data-m="high">性能</button>
+                    <button class="seg" type="button" data-m="balanced">均衡</button>
+                    <button class="seg" type="button" data-m="low">省电</button>
+                  </div>
+                </div>
+
+                <!-- ⑦ 操作：主按钮吃满，次要动作收进 ⋯ -->
+                <div class="ble-acts">
+                  <button class="btn primary sm" id="btnBleReconnect" type="button">重连</button>
+                  <button class="btn ghost sm ble-more" id="btnBleMore" type="button" aria-label="更多">⋯</button>
+                </div>
               </div>
-              -->
+              <p class="set-foot" id="bleHint">链路会自动重连；有 USB 线时优先走有线。</p>
               <div class="set-sec">原始数据 · 协议调试</div>
               <div class="set-card set-pad">
                 <div class="card-hd">

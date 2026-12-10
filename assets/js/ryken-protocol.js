@@ -31,14 +31,28 @@
      不断流；官方上位机 = 开机发一次 B + 每秒一个 C。
    ══════════════════════════════════════════════════════════ */
 
+/* ★ 帧布局（2026-12-09 真机确认，BLE 与 USB 同一套）：
+     b[i+0] = 0x55 同步头
+     b[i+1] = 总长（旧固件 27 / 新固件 33 / BLE 模块实测 34）
+     b[i+2] = 类型：0x20 = 测量帧，0x00 = 信息帧
+   原来这里把 b[i+1] 当类型（typeData=0x1B），等于把「长度」当「类型」：
+   BLE 模块发 0x22(34) 就永远匹配不上，测量帧全被丢掉 → 「已连接、fps 0」。
+   typeData/typeInfo 保留旧值只为兼容老调用点，真正判类型用 kindMeas/kindInfo。 */
 export const KNOWN = {
   reportId: 0x00,
   sync: 0x55,
-  typeData: 0x1B,   // 测量帧（兼容旧名 type）
-  typeInfo: 0x1A,
+  kindMeas: 0x20,   // b[i+2]：测量帧
+  kindInfo: 0x00,   // b[i+2]：信息帧
+  typeData: 0x1B,   // 旧值，仅兼容引用
+  typeInfo: 0x1A,   // 旧值，仅兼容引用
   type: 0x1B,
   payloadLen: 0x20,
 };
+
+/** 是不是测量帧：同步头 + b[i+2]==0x20。官方 isMeasHeader 同名同义。 */
+export function isMeasHeader(b, i) {
+  return b[i] === 0x55 && b[i + 2] === 0x20;
+}
 
 /** 开流协议命令（64 字节报告负载，不含报告 ID 字节） */
 export const CMD = {
@@ -99,7 +113,7 @@ export function decodeFrame(hex, t, rawT) {
   const b = parseHex(hex);
   const i = syncIndex(b);
   if (i < 0) return null;
-  if (b[i + 1] !== KNOWN.typeData) return null;
+  if (!isMeasHeader(b, i)) return null;
   if (b.length < i + 21) return null;
   const vbus = f32be(b, i + 3);
   const ibus = f32be(b, i + 7);
@@ -109,6 +123,27 @@ export function decodeFrame(hex, t, rawT) {
   const cc1 = u16be(b, i + 15) / 1000;
   const cc2 = u16be(b, i + 17) / 1000;
   const temp = u16be(b, i + 19);
+  /* ── 帧尾扩展字段（官方 1.1.347 布局，按帧内总长判断，短帧一律给 0 不越界）──
+       L = b[i+1]：旧固件 27 / 一轮 33 / 二轮 34（BLE 实测 34）
+       +21..22  phoneBatt（手机电量；>100 说明按 0.1% 上报，除以 10）
+       +23      proto（充电协议 TypeName 枚举）
+       +24      pdnum<<4 | rdoid（PD 总档位 / 当前档位）
+       +25      rdotype<<4 | rdolen（申请类型 / 总档位数，仅 34B 有）
+       +26..27  pdmax     +28..29 ufcsV     +30..31 ufcsA（34B；33B 整体前移 1 字节） */
+  const L = b[i + 1];
+  const battRaw = (L >= 25 && b.length >= i + 23) ? u16be(b, i + 21) : 0;
+  const batt = battRaw > 100 ? battRaw / 10 : battRaw;
+  const ext34 = L >= 34 && b.length >= i + 32;
+  const ext33 = !ext34 && L >= 33 && b.length >= i + 31;
+  const proto = (ext34 || ext33) ? b[i + 23] : 0;
+  const pdByte = (ext34 || ext33) ? b[i + 24] : 0;
+  const pdnum = pdByte >> 4, rdoid = pdByte & 0x0F;
+  const pdoByte = ext34 ? b[i + 25] : 0;
+  const rdotype = pdoByte >> 4, rdolen = pdoByte & 0x0F;
+  const base = ext34 ? 26 : 25;
+  const pdmax = (ext34 || ext33) ? u16be(b, i + base) : 0;
+  const ufcsV = (ext34 || ext33) ? u16be(b, i + base + 2) : 0;
+  const ufcsA = (ext34 || ext33) ? u16be(b, i + base + 4) : 0;
 
   // 容量/能量：对电流、功率按时间积分（与官方 CSV 的 charge/energy 同义）
   // 积分用原始时间戳：切换相对/系统时间只平移显示轴，不打断积分
@@ -122,14 +157,15 @@ export function decodeFrame(hex, t, rawT) {
   }
   _lastT = it;
 
-  return { t, vbus, ibus, pwr: vbus * ibus, cc1, cc2, dp, dm, temp, cap: _cap, wh: _wh };
+  return { t, vbus, ibus, pwr: vbus * ibus, cc1, cc2, dp, dm, temp, cap: _cap, wh: _wh,
+    batt, proto, pdnum, rdoid, rdotype, rdolen, pdmax, ufcsV, ufcsA };
 }
 
 /** 从设备信息帧（0x1A）提取 BCD 压缩的 SN，如 "12345678" */
 export function snFromFrame(hex) {
   const b = parseHex(hex);
   const i = syncIndex(b);
-  if (i < 0 || b[i + 1] !== KNOWN.typeInfo || b.length < i + 20) return null;
+  if (i < 0 || b[i + 2] !== KNOWN.kindInfo || b.length < i + 20) return null;
   let s = '';
   for (let k = i + 16; k <= i + 19; k++) {
     const v = b[k];
@@ -149,10 +185,11 @@ export function frameHeader(hex) {
     reportId: b[0],
     syncIdx: i,
     sync: i >= 0 ? b[i] : null,
-    type: i >= 0 ? b[i + 1] : null,
+    totalLen: i >= 0 ? b[i + 1] : null,     // b[i+1] 是总长，不是类型
+    type: i >= 0 ? b[i + 2] : null,         // b[i+2] 才是类型
     payloadLen: i >= 0 ? b[i + 2] : null,
     seq: b[b.length - 1],
-    isDataFrame: i >= 0 && b[i + 1] === KNOWN.typeData,
+    isDataFrame: i >= 0 && b[i + 2] === KNOWN.kindMeas,
   };
 }
 
@@ -209,9 +246,10 @@ export function crc16(bytes) {
 
 /** 0x1A/0x1B 帧自带的 CRC 位置（相对同步头：0x1A 覆盖 24B、0x1B 覆盖 25B） */
 export function frameCrcOk(b, i) {
-  const t = b[i + 1], L = t === 0x1A ? 24 : (t === 0x1B ? 25 : 0);
-  if (!L || b.length < i + L + 2) return null;
-  return ((b[i + L] << 8) | b[i + L + 1]) === crc16(b.slice(i, i + L));
+  /* b[i+1] 就是这一帧的总长（含 2 字节 CRC），直接拿它算 */
+  const L = b[i + 1];
+  if (!L || L < 8 || b.length < i + L) return null;
+  return ((b[i + L - 2] << 8) | b[i + L - 1]) === crc16(b.slice(i, i + L - 2));
 }
 
 /* ── PD 消息类型名表 ──
@@ -292,8 +330,9 @@ export function decodeProtocolFrame(hex, ctx = {}) {
   const b = parseHex(hex);
   const i = syncIndex(b);
   if (i < 0) return null;
-  const ft = b[i + 1];
-  if (ft === KNOWN.typeData || ft === KNOWN.typeInfo) return null;   // 测量帧/信息帧走另一条路
+  const kind = b[i + 2];
+  if (kind === KNOWN.kindMeas || kind === KNOWN.kindInfo) return null;  // 测量帧/信息帧走另一条路
+  const ft = b[i + 1];                                                // 协议帧：b[i+1] 仍是总长
   const len = ft - 5;
   if (len < 1 || i + 3 + len + 2 > b.length) return null;
   const data = b.slice(i + 3, i + 3 + len);

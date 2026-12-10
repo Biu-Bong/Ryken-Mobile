@@ -175,6 +175,9 @@ export class AndroidSource extends BaseSource {
     super(store);
     this.R = opts.bridge || window.Ryken;
     this.pollMs = opts.pollMs || 50;      // 20Hz 轮询
+    /* ★ 2026-12-10（构建 204）：用户主动断开 / 忘记设备后合上的闸。
+       初始化成 false，不靠 undefined 当 false 用。 */
+    this._userHeld = false;
     this.timer = null;
     this.t0 = 0;
     this.total = 0;
@@ -234,6 +237,12 @@ export class AndroidSource extends BaseSource {
       this._sessionReset();
       try { this.R.pollFrames(); } catch {}
       this.running = true;
+      /* ★ 2026-12-10（构建 187）：重开记录时把射频档位提回来。
+         stop() 里降到 LOW_POWER 了，不在这里恢复的话，重新开始记录会一直用
+         100~125ms 连接间隔收数据 —— 数值卡只有 8~10Hz，曲线点也稀。
+         syncLinkMode 定义在 app.js（这个模块不 import app），所以走全局钩子：
+         auto 档按记录速率推导，手选档按手选的。 */
+      try { window.__syncLinkMode?.(); } catch {}
       /* ★ 2026-10-24 审核修复：每次「停止→开始」都会走到这里（stop() 只置 running=false
          和 freezeStore，有意不停泵）。原来不清旧 timer 就新建，句柄被覆盖但旧泵继续跑：
          N 套 pump 每 50ms 并发（首个把队列取空、其余空转，但 JSON.parse / decodeProto /
@@ -248,6 +257,11 @@ export class AndroidSource extends BaseSource {
   }
 
   tryConnect() {
+    /* ★ 2026-12-10（构建 199）：用户点过「断开链路」之后，这里原来照样每 2.5 秒
+       把链路拉回来 —— 实测点断开 3 秒内 connected 又变 true，看起来像按钮没反应。
+       现在加一个手动断开闸：disconnect() 置 _userHeld=true，只有用户再点「重连」
+       或重新选设备才清掉，自动重连全程让路。 */
+    if (this._userHeld) return;
     let st;
     try { st = this.status(); } catch { return; }
     if (st.connected) {
@@ -258,13 +272,34 @@ export class AndroidSource extends BaseSource {
     try { this.R.connect(); } catch {}  // 未授权时这里会弹系统授权框
   }
 
+  /* 用户主动断开：闸上，自动重连停手 */
+  userDisconnect() {
+    this._userHeld = true;
+    try { this.R.disconnect(); } catch {}
+  }
+
+  /* 用户主动重连：闸开，恢复正常自动重连 */
+  userReconnect() {
+    this._userHeld = false;
+    try { return this.R.autoConnect(); } catch { return false; }
+  }
+
   async stop() {
     /* 「停止记录」语义（用户 2026-10-10 定稿）：**曲线冻结、实时数值继续走**。
        泵送不停 —— 帧继续解码，但不再写入 store（曲线/统计/采样点数全部冻结），
        最新一帧放在 this.live 供数值卡（updateReadouts）持续刷新。
-       ⚠ USB 流与握手不动：重新开始记录时秒起。 */
+       ⚠ USB 流与握手不动：重新开始记录时秒起。
+
+       ★ 2026-12-10（构建 187）补：原来这里只有两行赋值，射频一点没停 ——
+       原生 running 还是 true、CCCD 订阅着、优先级锁 HIGH，每秒醒 67~89 次。
+       现在按「记录速率」把连接优先级降到对应档位（默认 10SPS → LOW_POWER，
+       8~10 次/s，少 87%）。链路还在、notify 还在，数值卡刷新率从 20Hz 掉到
+       8~10Hz —— 人眼看电压电流，10Hz 够（updateReadouts 本来就节流到 70ms）。 */
     this.running = false;
     this.freezeStore = true;
+    /* 传 1000 而不是 this.decimMs：停记录时无论当前档位是 native 还是 1SPS，
+       都降到 LOW_POWER。重启记录时 start() 会重新调 applyDataPolicy() 提回去。 */
+    try { window.RykenBle?.setLinkMode?.('low'); } catch {}
   }
 
   pump() {
@@ -294,7 +329,7 @@ export class AndroidSource extends BaseSource {
       }
       else if (window.__ryken_log && (this._decFailN || 0) < 3) {
         const s = f.hex || '';
-        if (s.startsWith('55 1b') || s.startsWith('00 55 1b')) {
+        if (/^(00 )?55 [0-9a-f]{2} 20/.test(s)) {   // 同步头 + 总长 + 类型0x20 = 测量帧
           this._decFailN = (this._decFailN || 0) + 1;
           window.__ryken_log('测量帧解码失败: ' + s.slice(0, 60));
         }

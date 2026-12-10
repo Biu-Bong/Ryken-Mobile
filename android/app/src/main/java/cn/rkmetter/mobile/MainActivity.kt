@@ -86,12 +86,12 @@ class MainActivity : Activity() {
         RykenUsb.onStateChanged = {
             runOnUiThread { notifyWeb() }
         }
-        /* ★ 蓝牙链路：1.1.1 起**临时停用**（未实测，UI 与原生桥都不装配）。
-           类保留在 RykenBle.kt，恢复时把下面三行注释放开即可：
-             RykenBle.init(this)
-             RykenBle.permRequester = { ... requestPermissions(RykenBle.requiredPerms(), BLE_PERM_REQ) }
-           前端对应恢复点见 assets/js/app.js 的 BLE_RELEASE_DISABLED_167 标记。 */
-        // BLE_RELEASE_DISABLED_167: RykenBle.init / permRequester 暂时不装配
+        /* ★ 蓝牙链路（2026-12-09 恢复）：开机即扫，有 USB 走 USB、没有就连蓝牙。
+           不开关、不手动扫描 —— 前端也不再有蓝牙开关和扫描按钮。 */
+        RykenBle.init(this)
+        RykenBle.permRequester = {
+            try { requestPermissions(RykenBle.requiredPerms(), BLE_PERM_REQ) } catch (_: Throwable) {}
+        }
         bridge = RykenBridge(this)
 
         /* ★ 前台服务改成「按需启动」（2026-10-24 用户：平时挂个没用的通知很烦）：
@@ -168,9 +168,9 @@ class MainActivity : Activity() {
         web.isHorizontalScrollBarEnabled = false
         bridge.bindWebView(web)              // fetchTextAsync 回传结果用（evaluateJavascript）
         web.addJavascriptInterface(bridge, "Ryken")
-        /* 蓝牙桥：1.1.1 起临时不注入 —— 前端取不到 window.RykenBle 就整块跳过蓝牙 UI。
-           恢复时注释放开即可，接口与 "Ryken" 同名同形，前端协议一行不用改。 */
-        // BLE_RELEASE_DISABLED_167: web.addJavascriptInterface(RykenBle, "RykenBle")
+        /* 蓝牙桥（2026-12-09 恢复）：window.RykenBle，与 "Ryken" 同名同形，
+           前端 AndroidSource 可以直接拿它当 bridge 用。 */
+        web.addJavascriptInterface(RykenBle, "RykenBle")
 
         web.webViewClient = object : WebViewClient() {
             override fun onPageFinished(v: WebView, url: String?) {
@@ -409,6 +409,24 @@ class MainActivity : Activity() {
         }
     }
 
+    /* ── 蓝牙权限结果（2026-12-09）────────────────────────────────
+       用户点了「允许」→ 立刻自动连；点了「拒绝」→ 什么都不做，前端状态行会显示待授权。
+       不弹二次说明框，不加引导页。 */
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == BLE_PERM_REQ) {
+            val ok = grantResults.isNotEmpty() &&
+                grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }
+            RykenBle.onPermissionResult(ok)
+            if (ok) RykenBle.autoConnect()
+            notifyWeb()
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == FILE_CHOOSER_REQ) {
             val cb = filePathCallback
@@ -519,6 +537,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         RykenUsb.onStateChanged = null       // 解除对 Activity 的引用，防泄漏（回调捕获了 this）
         RykenUsb.release(this)
+        RykenBle.permRequester = null
         super.onDestroy()
     }
 
@@ -543,6 +562,11 @@ class MainActivity : Activity() {
         hideSystemBars()
         // 回前台自愈：设备还插着但流停了（后台曾被冻结）→ 立即重连拉流
         if (RykenUsb.findDevice() != null && !RykenUsb.running) autoConnect(null)
+        /* 蓝牙同样自愈（2026-12-09）：没插 USB 才去碰蓝牙，避免两条管子抢资源。
+           已连着就不动；没连上就再走一遍自动连接（有历史 MAC 秒连，没有就扫）。 */
+        if (RykenUsb.findDevice() == null && !RykenBle.connected) {
+            RykenBle.autoConnect()
+        }
         /* ⚠ 另一种自愈（2026-10-12 用户点出问题所在）：
            "连着、也在跑，但一个字节都没收到" —— 运行标志是 true，上面那条判断不到，
            于是 App 会永远挂着一条已经失效的连接，既不重连、也就不重新握手，
