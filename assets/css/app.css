@@ -205,6 +205,18 @@ body{
   transition:border-color .2s, color .2s;
 }
 .conn-pill:active{ transform:scale(.97); }
+.conn-pill{ gap:3.5px; padding:4px 9px 4px 8px; }
+.conn-pill .conn-ico{ width:11px; height:13px; margin-right:-0.5px; display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; }
+.conn-pill .conn-ico:empty{ display:none; }
+.conn-pill .conn-ico svg{ width:11px; height:13px; display:block; }
+/* 链路晕染微光（柔和光晕风格）：蓝牙=雾蓝系，USB=翡翠绿系，圆点保持绿色表示已连通 */
+.conn-pill.on.link-ble{ border-color:rgba(96,165,250,.42); color:#93c5fd; }
+.conn-pill.on.link-ble .conn-ico{ filter:drop-shadow(0 0 4px rgba(59,130,246,.65)); color:#60a5fa; }
+.conn-pill.on.link-usb{ border-color:rgba(34,197,94,.4); color:#86efac; }
+.conn-pill.on.link-usb .conn-ico{ filter:drop-shadow(0 0 4px rgba(34,197,94,.6)); color:#4ade80; }
+.trig-hint{ grid-column:1/-1; font-size:calc(11px * var(--fscale)); color:var(--tx-3); line-height:1.4; min-height:0; }
+.trig-hint:empty{ display:none; }
+.trig-hint.counting{ color:#f59e0b; font-weight:600; }
 .conn-pill .dot{
   width:7px; height:7px; border-radius:50%;
   background:#667085; box-shadow:0 0 0 0 rgba(102,112,133,.5);
@@ -1244,7 +1256,7 @@ html[data-theme="light"] .tab-ind{ background:rgba(44,182,163,.12); }
 /* 沉浸（状态栏已隐藏）：顶栏几乎贴到屏幕物理上缘，但留 10px 安全边距 ——
    手机屏幕四角是圆弧，完全贴 0 时 LOGO/连接胶囊会被圆角截掉一块（用户实测）。
    10px 比状态栏高度（24-40px）小得多，视觉上仍是"贴边"效果 */
-html.imm .topbar{ padding-top:10px; min-height:calc(var(--topbar-h) + 10px); }
+html.imm .topbar{ padding-top:max(10px, var(--sys-t, var(--safe-t))); min-height:calc(var(--topbar-h) + max(10px, var(--sys-t, var(--safe-t)))); }
 
 /* ── A 屏黑主题（暗色 + 设置开启）：OLED 纯黑，不发光像素更省电 ── */
 html.amoled{
@@ -2880,7 +2892,7 @@ html[data-motion-off] .ble-more-menu{ animation:none; }
   position:fixed; left:50%; top:50%;
   transform:translate(-50%,-50%) scale(.96);
   width:min(340px,86vw);
-  background:var(--card); border:1px solid var(--line);
+  background:var(--panel); border:1px solid var(--line);
   border-radius:16px; padding:14px 14px 10px;
   box-shadow:0 24px 60px rgba(0,0,0,.55);
   z-index:120; opacity:0; pointer-events:none;

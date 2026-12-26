@@ -16,7 +16,6 @@ cd /d "%~dp0"
 REM ── adb：优先 ANDROID_HOME，其次 PATH ──
 set "ADB="
 if defined ANDROID_HOME if exist "%ANDROID_HOME%\platform-tools\adb.exe" set "ADB=%ANDROID_HOME%\platform-tools\adb.exe"
-if not defined ADB if exist "D:\AndroidDev\sdk\platform-tools\adb.exe" set "ADB=D:\AndroidDev\sdk\platform-tools\adb.exe"
 if not defined ADB for %%I in (adb.exe) do if not "%%~$PATH:I"=="" set "ADB=%%~$PATH:I"
 if not defined ADB (
   echo [X] 找不到 adb：设 ANDROID_HOME，或把 platform-tools 加进 PATH。

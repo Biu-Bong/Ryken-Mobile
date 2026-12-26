@@ -854,17 +854,26 @@ function bufTimeText() {
   return '约 ' + (Math.round(h / 24 * 10) / 10) + ' 天';
 }
 function applyBufCapacity() {
-  cfg.bufMB = Math.min(1000, Math.max(100, Math.round(+cfg.bufMB || 100)));
-  if (!store.setCapacity(bufPoints(cfg.bufMB))) {
-    cfg.bufMB = 100;
-    store.setCapacity(bufPoints(100));
-    toast('内存不足，缓存已回落 100MB');
+  const previousMB = Math.round(store.capacity * store.n * 8 / (1024 * 1024));
+  const requested = Math.min(1000, Math.max(100, Math.round(+cfg.bufMB || 100)));
+  const changed = bufPoints(requested) !== store.capacity;
+  let applied = true;
+  if (changed && !allowRecordDiscard('修改曲线缓存')) {
+    cfg.bufMB = previousMB;
+    applied = false;
+  } else if (changed && !store.setCapacity(bufPoints(requested))) {
+    cfg.bufMB = previousMB;
+    applied = false;
+    toast('内存不足，已保留原缓存和记录', 3000);
+  } else {
+    cfg.bufMB = requested;
   }
   const inp = $('#sBufMB');
   if (inp) inp.value = cfg.bufMB;
   const t = $('#sBufTime');
   if (t) t.textContent = bufTimeText();
   save();
+  return applied;
 }
 $$('[data-num]').forEach(btn => btn.addEventListener('click', () => {
   const key = btn.dataset.num, d = parseFloat(btn.dataset.d);
@@ -912,7 +921,8 @@ function syncFrozenBanner() {
 }
 
 let running = false;
-function setRecording(on) {
+function setRecording(on, { resume = false } = {}) {
+  const wasRunning = running;
   running = on;
   const b = $('#btnRun');
   b.classList.toggle('running', on);
@@ -938,7 +948,13 @@ function setRecording(on) {
       window.Ryken.setRecording(on && !(source && source.demo));
     }
   } catch {}
-  if (on) { _recWallStart = Date.now(); _recGapWarned = 0; _trigArmed = false; _trigLastT = -1; trigBelowSince = 0; }
+  if (on) {
+    _recWallStart = Date.now();
+    _trigArmed = false; _trigLastT = -1; _trigLastAdvanceAt = -Infinity; trigBelowSince = 0;
+    if (!wasRunning) resetRecGapObservation({ resume });
+  } else {
+    _recGapObs = null;
+  }
 }
 
 /* 记录连续性监测（发版前新增 2026-10-13）：
@@ -947,6 +963,31 @@ function setRecording(on) {
    ★ 2026-10-24 保活退回普通后台后，中断不再被「强保活」掩盖，提示措辞按常亮开关分两种：
    关着常亮 → 引导开启；开着常亮还断 → 说明被系统冻结了，只能如实告知。 */
 let _recWallStart = 0, _recGapWarned = 0;
+let _recGapObs = null;
+
+function recGapMarker() {
+  const size = store && store.size ? store.size : 0;
+  return {
+    gen: typeof store?._generation === 'number' ? store._generation : null,
+    push: typeof store?._pushCount === 'number' ? store._pushCount : null,
+    size,
+    tail: size ? store.at(size - 1, 't') : null,
+  };
+}
+
+/* 记录缺口只统计本次「开始/续录」之后新收到的数据跨度。
+   续录保留 B01 时间轴，暂停间隔和旧记录不能拿来和新墙钟起点混算；
+   首个新样本到达前不设基准，避免把连接等待误报成丢数据。 */
+function resetRecGapObservation({ resume = false } = {}) {
+  _recGapWarned = 0;
+  const marker = recGapMarker();
+  if (!resume && store && store.size) {
+    _recGapObs = { waiting: false, wallStart: Date.now(), dataStart: store.at(store.size - 1, 't'), marker };
+  } else {
+    _recGapObs = { waiting: true, wallStart: 0, dataStart: 0, marker };
+  }
+}
+
 function checkRecGap() {
   if (!running || !store.size || !_recWallStart) return;
   /* 演示模式的帧是模拟生成的，时间轴口径与墙钟不必一致 —— 拿它算缺口纯属误报 */
@@ -964,9 +1005,35 @@ function checkRecGap() {
      此时 gap 会随着墙钟一路虚涨，每 3 秒弹一次提示（原有隐患，2026-10-24 审核发现）。
      满了就不做这个判断：能看出来的只有「最近这段时间没进数据」，交给其它诊断手段。 */
   if (store.size >= store.capacity) return;
+  const now = Date.now();
+  const marker = recGapMarker();
+  let obs = _recGapObs;
+  if (!obs) {
+    obs = _recGapObs = { waiting: false, wallStart: _recWallStart, dataStart: store.at(0, 't'), marker };
+  }
+  if (marker.gen !== obs.marker.gen) {
+    if (obs.waiting) {
+      _recGapObs = { waiting: true, wallStart: 0, dataStart: 0, marker };
+    } else {
+      _recGapObs = { waiting: false, wallStart: now, dataStart: store.at(store.size - 1, 't'), marker };
+    }
+    _recGapWarned = 0;
+    return;
+  }
+  if (obs.waiting) {
+    const arrived = marker.push != null && obs.marker.push != null
+      ? marker.push !== obs.marker.push
+      : (marker.size !== obs.marker.size || marker.tail !== obs.marker.tail);
+    if (!arrived) return;
+    obs.waiting = false;
+    obs.wallStart = now;
+    obs.dataStart = store.at(store.size - 1, 't');
+    obs.marker = marker;
+    return;
+  }
   const n = store.size;
-  const dataMs = store.at(n - 1, 't') - store.at(0, 't');
-  const wallMs = Date.now() - _recWallStart;
+  const dataMs = store.at(n - 1, 't') - obs.dataStart;
+  const wallMs = now - obs.wallStart;
   const gap = wallMs - dataMs;
   if (gap > 3000 && gap > _recGapWarned + 3000) {
     _recGapWarned = gap;
@@ -1005,7 +1072,8 @@ function clearSessionData({ protocol = false } = {}) {
      否则「记录中按清零」时 dataMs 归零而 wallMs 照走 → checkRecGap 立刻误报
      「记录中断过：丢了 N 分钟」，更糟的是 _recGapWarned 被抬到那个高度，
      本次会话后续的真缺口永远满足不了 gap > _recGapWarned + 3000 → 检测彻底失效。 */
-  if (running) { _recWallStart = Date.now(); _recGapWarned = 0; }
+  resetRecGapObservation();
+  if (running) { _recWallStart = Date.now(); }
   lastRead = null;
   readoutsBlank = false;                 // 强制重走一次置空（否则被幂等守卫挡住）
   clearReadouts();
@@ -1013,7 +1081,7 @@ function clearSessionData({ protocol = false } = {}) {
   liveChart.follow = true; bigChart.follow = true;
   syncViewButtons();                     // 清零 = 新会话，回到自动模式（但保留跟随/缩放的选择）
   _stopReason = '';
-  _trigArmed = false; _trigLastT = -1; trigBelowSince = 0;
+  _trigArmed = false; _trigLastT = -1; _trigLastAdvanceAt = -Infinity; trigBelowSince = 0;
   syncFrozenBanner();
   liveChart.draw(); bigChart.draw();
 }
@@ -1035,8 +1103,8 @@ $('#btnLiveClear').addEventListener('click', () => {
 async function resumeRecording() {
   if (running || !recorder) return;
   try {
-    await recorder.start();
-    setRecording(true);
+    await recorder.start({ resume: true });
+    setRecording(true, { resume: true });
     toast('已继续记录');
   } catch (e) { toast('继续记录失败：' + e.message, 3000); }
 }
@@ -1529,7 +1597,7 @@ function bleUiTick() {
     if (usb && R && R.status) { try { st = JSON.parse(R.status() || '{}'); } catch {} }
     const live = !!(st.connected && st.streaming);
     dot.dataset.s = usb ? 'usb' : 'off';
-    _bleSet('bleModel', usb ? (st.productSn ? 'RK-X3 · 有线' : (($('#devName')?.textContent) || '有线连接')) : '未连接');
+    _bleSet('bleModel', usb ? ((modelLabel(st) || 'RK-X3') + (st.productSn ? ' · 有线' : '')) : '未连接');
     _bleSet('bleLink', usb
       ? (live ? 'USB 链路 · 正在接收测量帧' : (st.connected ? 'USB 已连接，尚未开始收流' : '走 USB 线，数据由有线链路提供'))
       : '本机没有蓝牙模块');
@@ -1581,9 +1649,7 @@ function bleUiTick() {
   let state = 'off', mdl = '未连接', hint = '未检测到模块 · 会自己重试';
   if (st.connected) {
     state = st.streaming ? 'on' : 'idle';
-    mdl = st.model === 'RKX3Pro' ? 'RK-X3 Pro'
-        : st.model === 'RKX3' ? 'RK-X3'
-        : (st.name || 'RKX3-BLE');
+    mdl = MODEL_LABEL[st.model] || modelLabel(st) || st.name || 'RKX3-BLE';
     hint = st.streaming ? '蓝牙链路 · 正在接收测量帧' : '蓝牙链路已建立，尚未开始收流';
     if (!st.handshake || st.handshake !== 'ok') hint = '蓝牙链路已建立 · 握手未完成';
   } else if (st.connecting) { state = 'wait'; mdl = st.name || '连接中…'; hint = '正在建立 GATT 连接…'; }
@@ -1771,19 +1837,95 @@ setInterval(() => {
   if (activeView !== 'set') return;
   bleUiTick();
 }, 2000);
-bleUiTick();
+/* 顶层先不刷：bleUiTick 依赖模块后半段声明的 MODEL_LABEL，
+   在这里直接调用会在「已连接」分支触发 TDZ ReferenceError，中断整个模块 ——
+   设置导航 setStack/setNavSeq/initSetNav 全都执行不到，点设置就卡死/空白。
+   第一次刷新改到 boot() 末尾，等所有声明就绪后再跑。 */
 
 /* 链路操作按钮：主按钮「重连」吃满 + ⋯ 收次要动作。
    重连 = 按上次 MAC 直连（没有就扫一轮）；断开 = 只断当前链路，不动记忆；
    忘记设备 = 清掉 lastAddr，下次要重新扫（忘记时不再额外调 disconnect，
    forget() 内部已经断过了 —— 原来在外面又调一次 disconnect，等于连断两遍）。 */
+/* 手动重连兜底：当一加/MTK Type-C 双方抢 Sink 导致没枚举出 USB 时，
+   若用户已在系统里给本 App 授予过 root（su 静默可用），执行一次 preferred_role=source + role none→host。
+   注意：用 timeout 0 探测会让 su 直接报错而不弹授权框吗？su 默认会弹授权框，因此只在本机 App 已加入
+   KernelSU 白名单（调用立即成功）时才有效；为绝不打扰前台，这里先检测 su 是否可非交互执行。 */
+let _deepFixRunning = false;
+function tryUsbHostDeepFix(onDone) {
+  if (_deepFixRunning) return false;
+  if (!window.Ryken || !window.Ryken.fixUsbHostRole) return false;
+  // 只在明确需要 root 的场景手动触发（按钮点击本身属于用户主动操作）；App 端 su 若未授权由 KernelSU 处理。
+  // 为避免自动弹 root 授权框，默认关闭自动触发，仅当用户开启 __allowRootDeepFix 或在设置中确认后执行。
+  if (window.__allowRootDeepFix !== true) return false;
+  _deepFixRunning = true;
+  try { window.Ryken.fixUsbHostRole(); } catch (e) { _deepFixRunning = false; return false; }
+  toast('正在重置 USB 主机角色（preferred_role=source）…', 2000);
+  setTimeout(() => {
+    _deepFixRunning = false;
+    let has = false;
+    try { has = !!JSON.parse(window.Ryken.status()).hasDevice; } catch {}
+    if (has) switchToUsbLink('USB 已识别，正在切换到有线链路…');
+    else toast('USB 主机角色已重置，仍未枚举到设备，请检查线材或翻转 Type-C 插头', 3000);
+    if (onDone) onDone(has);
+  }, 3500);
+  return true;
+}
+
+let _lastRecordProtectionNotice = -Infinity;
+function allowRecordDiscard(action, quiet = false) {
+  if (!store.size) return true;
+  const now = Date.now();
+  if (!quiet || now - _lastRecordProtectionNotice >= 10000) {
+    _lastRecordProtectionNotice = now;
+    toast(`${action}已暂停：现有记录尚未清零，请先导出并清零后再操作`, 4000);
+  }
+  return false;
+}
+
+function switchToUsbLink(reasonText) {
+  if (!allowRecordDiscard('切换到 USB')) return false;
+  toast(reasonText || '检测到 USB，正在切换到有线链路…', 1800);
+  try { sessionStorage.setItem('ryken.autoSw', '0'); } catch {}
+  setTimeout(() => { if (allowRecordDiscard('切换链路')) location.reload(); }, 300);
+}
+
+function switchToBleLink(reasonText) {
+  if (!allowRecordDiscard('切换到蓝牙')) return false;
+  if (!window.RykenBle) { toast('本机不支持蓝牙连接', 2200); return; }
+  toast(reasonText || '未检测到 USB，正在重连蓝牙模块…', 2000);
+  try { sessionStorage.setItem('ryken.autoSw', '0'); } catch {}
+  setTimeout(() => { if (allowRecordDiscard('切换链路')) location.reload(); }, 300);
+}
+
 $('#btnBleReconnect')?.addEventListener('click', () => {
   const B = window.RykenBle;
+  /* 手动重连先看 USB：插着线时不能因为当前是蓝牙链路就只重连蓝牙。 */
+  let usbPresent = false;
+  try { usbPresent = !!JSON.parse(window.Ryken?.status?.() || '{}').hasDevice; } catch {}
+  if (usbPresent) {
+    if (window.__rykenLink === 'usb') {
+      toast('正在重连 USB 功率表…', 1800);
+      try { source?.userReconnect ? source.userReconnect() : window.Ryken?.reconnect?.(); } catch (e) { toast('重连失败：' + e.message, 2600); }
+    } else {
+      switchToUsbLink();
+    }
+    return;
+  }
+  /* 无 USB：无论当前显示的是哪条链路，都应重连蓝牙（修正旧逻辑误调 Ryken.reconnect()） */
+  if (!B) {
+    toast('正在重试 USB…', 1800);
+    try { window.Ryken?.reconnect?.(); } catch {}
+    return;
+  }
+  if (window.__rykenLink !== 'ble') {
+    switchToBleLink('未检测到 USB，正在切换到蓝牙链路…');
+    return;
+  }
   if (!B) { toast('当前是有线链路，无需重连蓝牙', 2200); return; }
   try {
     if (source && source.userReconnect) source.userReconnect();
     else B.autoConnect();
-    toast('正在重连模块…', 1800);
+    toast('未检测到 USB，正在重连蓝牙模块…', 1800);
   } catch (e) { toast('重连失败：' + e.message, 2600); }
   setTimeout(bleUiTick, 600);
 });
@@ -2582,10 +2724,21 @@ function updateFootTime() {
 /* 自动停止：记录中，触发依据 < 触发阈值 且持续 持续时间 秒 → 自动停止记录 */
 let trigBelowSince = 0;
 /* 自动停止的两个守卫（2026-12-09）：
-   _trigArmed   —— 本次记录里出现过一次 ≥ 阈值才允许计时（否则开头 0W 会立刻触发）
+   _trigArmed   —— 记录本次是否出现过 ≥ 阈值的样本，不限制首次低值开始计时
    _trigLastT   —— 上一拍看到的最新样本时间戳；没推进就说明数据没在流，不计时 */
 let _trigArmed = false;
 let _trigLastT = -1;
+let _trigLastAdvanceAt = -Infinity;
+function triggerDataIsFresh(sampleT, now, periodMs = 50) {
+  if (!Number.isFinite(sampleT) || !Number.isFinite(now)) return false;
+  if (sampleT !== _trigLastT) {
+    _trigLastT = sampleT;
+    _trigLastAdvanceAt = now;
+  }
+  const period = Number.isFinite(periodMs) && periodMs > 0 ? periodMs : 50;
+  const budgetMs = Math.max(1500, Math.min(10000, period * 2.5));
+  return now >= _trigLastAdvanceAt && now - _trigLastAdvanceAt <= budgetMs;
+}
 let _statTick = 0;
 setInterval(() => {
   updateFootTime();                               // 曲线时长脚注（200ms 一次，txt 不变则不写 DOM）
@@ -2597,44 +2750,59 @@ setInterval(() => {
     else if (cfg.chartMode === 'measure') renderMeasurePanel();
   }
   const auto = $('#fAutoStop');
-  if (!running || !auto || !auto.checked || !store.size) { trigBelowSince = 0; return; }
-  const base = $('#fTrigBase .seg.is-active')?.dataset.val || '功率';
-  const thr = parseFloat($('#fTrigVal').value) || 0;
-  const dur = (parseFloat($('#fDur').value) || 0) * 1000;
-  if (thr <= 0 || dur <= 0) { trigBelowSince = 0; return; }
-  const key = base === '电压' ? 'vbus' : base === '电流' ? 'ibus' : 'pwr';
-  /* ★ 2026-12-09 修复「数据在动、曲线不动」的真正根因 —— 自动停止误触发。
-     旧逻辑只看「当前值 < 阈值」：刚点开始记录的那几秒，设备还没吐第一帧测量数据
-     （蓝牙要等握手 + 首个 0x20 帧），store 里存的是 0 V / 0 A → 功率 0 W < 阈值 1 W，
-     计时器一路累到 10 秒 → 自动停止。此后真数据到了，source.live 继续刷新数值卡，
-     但 store 已冻结 → 数值在跳、曲线纹丝不动。用户看到的就是这个现象。
-     两个守卫：
-       ① armed —— 本次记录里**至少出现过一次 ≥ 阈值**才开始计时。语义也更对：
-          「充满后自动停止」不该在还没充上电的时候就停。
-       ② 数据必须真的在推进 —— 最新样本时间戳没变（泵停了/断流）就不累加计时。 */
-  const n = store.size;
-  const lastT = store.at(n - 1, 't');
-  if (lastT === _trigLastT) return;          // 这一拍没有新数据：不计时也不算复位
-  _trigLastT = lastT;
-  const v = store.at(n - 1, key);
-  if (!isFinite(v)) { trigBelowSince = 0; return; }
-  if (v >= thr) {
-    _trigArmed = true;
-    trigBelowSince = 0;
-    return;
-  }
-  if (!_trigArmed) { trigBelowSince = 0; return; }   // 还没上过阈值：不算「掉下来了」
-  const now = performance.now();
-  if (!trigBelowSince) trigBelowSince = now;
-  if (now - trigBelowSince >= dur) {
-    trigBelowSince = 0;
-    _trigArmed = false;
-    _stopReason = `自动停止：${base}低于 ${thr}${$('#fTrigUnit').textContent} 持续 ${dur / 1000} 秒`;
-    (async () => {
-      try { await recorder.stop(); } catch {}
-      setRecording(false);
-      toast(_stopReason, 3600);
-    })();
+  const hintEl = document.getElementById('autoStopHint');
+  const setHint = (msg, counting) => {
+    if (!hintEl) return;
+    if (hintEl.textContent !== msg) hintEl.textContent = msg;
+    hintEl.classList.toggle('counting', !!counting);
+  };
+  const base = $('#fTrigBase .seg.is-active')?.dataset.val || cfg.trigBase || '功率';
+  const thr = parseFloat($('#fTrigVal')?.value) || 0;
+  const dur = (parseFloat($('#fDur')?.value) || 0) * 1000;
+  if (!auto || !auto.checked) {
+    trigBelowSince = 0; setHint('');
+  } else if (!running) {
+    trigBelowSince = 0; setHint('');
+  } else if (thr <= 0 || dur <= 0) {
+    trigBelowSince = 0; setHint('自动停止已开启（阈值或持续时间需大于 0 才会生效）', false);
+  } else if (!store.size) {
+    trigBelowSince = 0; setHint('自动停止待命：等待首批测量数据…', false);
+  } else {
+    const key = base === '电压' ? 'vbus' : base === '电流' ? 'ibus' : 'pwr';
+    const n = store.size;
+    const lastT = store.at(n - 1, 't');
+    const dataStale = !triggerDataIsFresh(lastT, performance.now(), source?.decimMs || 50);
+    const v = store.at(n - 1, key);
+    if (!isFinite(v)) { trigBelowSince = 0; setHint('自动停止待命：当前数值无效', false); }
+    else if (dataStale) {
+      trigBelowSince = 0;
+      setHint('自动停止暂停计时：等待新的测量数据…', false);
+    } else if (v >= thr) {
+      _trigArmed = true;
+      trigBelowSince = 0;
+      const unit = $('#fTrigUnit')?.textContent || 'W';
+      setHint(`${base} ≥ ${thr}${unit}：高于阈值，持续监测中`, false);
+    } else {
+      /* 首批有效且新鲜的低值即可计时，持续时间只使用界面设置，不附加隐藏预热。
+         无数据、无效数值、断流或回到阈值以上都会在上方重置倒计时。 */
+      if (!trigBelowSince) trigBelowSince = performance.now();
+      const unit = $('#fTrigUnit')?.textContent || 'W';
+      const passedMs = performance.now() - trigBelowSince;
+      const leftSec = Math.max(0, (dur - passedMs) / 1000);
+      if (passedMs >= dur) {
+        trigBelowSince = 0;
+        _trigArmed = false;
+        setHint('', false);
+        _stopReason = `自动停止：${base}低于 ${thr}${unit} 持续 ${dur / 1000} 秒`;
+        (async () => {
+          try { await recorder.stop(); } catch {}
+          setRecording(false);
+          toast(_stopReason, 3600);
+        })();
+      } else {
+        setHint(`已低于 ${thr}${unit}：${leftSec.toFixed(1)} 秒后自动停止（${base} ${v.toFixed(3)}）`, true);
+      }
+    }
   }
 }, 200);
 
@@ -2646,6 +2814,15 @@ $('#connPill').addEventListener('click', () => {
   const isBle = window.__rykenLink === 'ble';
   const B = window.RykenBle;
   if (isBle && B) {
+    /* 蓝牙链路下点重连：先看 USB 是否已经枚举。已枚举就直接切回有线，
+       不能继续只调 RykenBle.autoConnect() —— 那会把用户困在蓝牙分支里，
+       明明插着功率表却一直扫描/连蓝牙。 */
+    let usbPresent = false;
+    try { usbPresent = !!JSON.parse(window.Ryken?.status?.() || '{}').hasDevice; } catch {}
+    if (usbPresent) {
+      switchToUsbLink();
+      return;
+    }
     toast('正在重连蓝牙模块…', 1600);
     try {
       /* 走 source 的 userReconnect：会顺手清掉「手动断开」闸，
@@ -2657,10 +2834,11 @@ $('#connPill').addEventListener('click', () => {
   }
   if (window.Ryken && window.Ryken.platform && window.Ryken.platform() === 'android') {
     toast('正在重连功率表…');
+    if (tryUsbHostDeepFix()) return;
     setTimeout(() => {
       let ok = false;
       try { ok = window.Ryken.reconnect(); } catch {}
-      toast(ok ? '已重新连接' : '重连未成功，请确认功率表已插好', 2400);
+      toast(ok ? '已发起 USB 重连' : '重连未成功，请确认功率表已插好', 2400);
     }, 30);
   } else {
     toast('正在连接桥接服务…');
@@ -2783,6 +2961,20 @@ $('#btnExportCsv2').addEventListener('click', exportCsv);
    真机改走原生分块写：JS 切片 → Ryken.fileBegin / fileWrite(B64) / fileEnd，
    落到公共 Download/RKMetter/（API 29+ MediaStore，免权限，文件管理器 / USB 直接可见）。 */
 const EXPORT_CHUNK = 131072;                       // 128KiB；base64 分片必须 4 字节对齐
+let _nativeExportBusy = false;
+let _csvExportBusy = false;
+async function* exportTextChunks(lines) {
+  let buf = [], size = 0;
+  for await (const ln of lines) {
+    buf.push(ln); size += ln.length + 1;
+    if (size >= EXPORT_CHUNK || buf.length >= 1000) {
+      yield buf.join('\n') + '\n';
+      buf = []; size = 0;
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  }
+  if (buf.length) yield buf.join('\n') + '\n';
+}
 function isAndroidApp() { try { return window.Ryken?.platform?.() === 'android'; } catch { return false; } }
 /* 文件名时间戳：20261011-165500（本地时间，可读、天然不重名） */
 function fileStamp() {
@@ -2790,43 +2982,48 @@ function fileStamp() {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 /* 文本分块写（CSV）：按行累积到 128KiB 再交原生，避免长字符串拼爆内存 */
-function saveTextToFile(name, mime, lines) {
+async function saveTextToFile(name, mime, lines) {
+  if (_nativeExportBusy) { toast('已有文件正在导出，请稍候'); return false; }
+  _nativeExportBusy = true;
   const R = window.Ryken;
-  const path = R.fileBegin(name, mime);
-  if (!path) { toast('导出失败：无法创建文件', 3000); return true; }
   try {
-    let buf = [], size = 0;
-    for (const ln of lines) {
-      buf.push(ln); size += ln.length + 1;
-      if (size >= EXPORT_CHUNK) {
-        if (!R.fileWrite(buf.join('\n') + '\n')) throw new Error('写入中断');
-        buf = []; size = 0;
-      }
+    if (!R.fileBegin(name, mime)) throw new Error('无法创建文件');
+    for await (const chunk of exportTextChunks(lines)) {
+      if (!R.fileWrite(chunk)) throw new Error('写入中断');
     }
-    /* 末块也补换行：CSV 以 LF 收尾更通用（Excel / pandas / 剪贴板拼接都不吃亏） */
-    if (buf.length && !R.fileWrite(buf.join('\n') + '\n')) throw new Error('写入中断');
-    toast('已导出：' + R.fileEnd(), 3200);
+    const committed = R.fileEnd();
+    if (typeof committed !== 'string' || !committed.trim()) throw new Error('文件提交失败');
+    toast('已导出：' + committed, 3200);
+    return true;
   } catch (e) {
     try { R.fileAbort(); } catch {}
     toast('导出失败：' + (e?.message || e), 3000);
+    return false;
+  } finally {
+    _nativeExportBusy = false;
   }
-  return true;
 }
 /* 二进制分块写（PNG base64）；toDataURL 出来的串按 128KiB 切，切点必然 4 字节对齐 */
 function saveB64ToFile(name, mime, b64) {
+  if (_nativeExportBusy) { toast('已有文件正在导出，请稍候'); return false; }
+  _nativeExportBusy = true;
   const R = window.Ryken;
-  const path = R.fileBegin(name, mime);
-  if (!path) { toast('导出失败：无法创建文件', 3000); return true; }
   try {
+    if (!R.fileBegin(name, mime)) throw new Error('无法创建文件');
     for (let i = 0; i < b64.length; i += EXPORT_CHUNK) {
       if (!R.fileWriteB64(b64.slice(i, i + EXPORT_CHUNK))) throw new Error('写入中断');
     }
-    toast('已导出：' + R.fileEnd(), 3200);
+    const committed = R.fileEnd();
+    if (typeof committed !== 'string' || !committed.trim()) throw new Error('文件提交失败');
+    toast('已导出：' + committed, 3200);
+    return true;
   } catch (e) {
     try { R.fileAbort(); } catch {}
     toast('导出失败：' + (e?.message || e), 3000);
+    return false;
+  } finally {
+    _nativeExportBusy = false;
   }
-  return true;
 }
 $('#btnExportPng').addEventListener('click', () => {
   if (!store.size) return toast('暂无数据', 1500);
@@ -3002,20 +3199,38 @@ function parseCsvTime(s) {
   if (!m) return NaN;
   return (+m[1]) * 3600000 + (+m[2]) * 60000 + Math.round(parseFloat(m[3]) * 1000);
 }
-function exportCsv() {
-  if (!store.size) return toast('没有数据');
-  const lines = [CSV_COLS.map(c => c.csv).join(',')];
-  const stride = Math.max(1, Math.floor(store.size / 200000));
-  for (let i = 0; i < store.size; i += stride) {
-    const r = store.row(i);
-    lines.push(CSV_COLS.map(c => (c.f ? c.out(r[c.f]) : c.out())).join(','));
+async function exportCsv() {
+  if (!store.size) { toast('没有数据'); return false; }
+  if (_csvExportBusy) { toast('CSV 正在导出，请稍候'); return false; }
+  _csvExportBusy = true;
+  try {
+    const snapshot = store.snapshot();
+    const lines = (function* () {
+      yield CSV_COLS.map(c => c.csv).join(',');
+      for (let i = 0; i < snapshot.size; i++) {
+        const r = snapshot.row(i);
+        yield CSV_COLS.map(c => (c.f ? c.out(r[c.f]) : c.out())).join(',');
+      }
+    })();
+    toast(`正在导出 ${snapshot.size} 条记录…`, 60000);
+    if (isAndroidApp()) return await saveTextToFile(`rkmetter-${fileStamp()}.csv`, 'text/csv', lines);
+    // 浏览器仍需要最终 Blob，但只保留文本块，不建立几十万行的对象/字符串数组。
+    const chunks = [];
+    for await (const chunk of exportTextChunks(lines)) chunks.push(chunk);
+    const blob = new Blob(chunks, { type: 'text/csv' });
+    const a = document.createElement('a');
+    const url = URL.createObjectURL(blob);
+    a.href = url;
+    a.download = `rkmetter-${Date.now()}.csv`; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('CSV 已导出');
+    return true;
+  } catch (e) {
+    toast('导出失败：' + (e?.message || e), 3000);
+    return false;
+  } finally {
+    _csvExportBusy = false;
   }
-  if (isAndroidApp()) return void saveTextToFile(`rkmetter-${fileStamp()}.csv`, 'text/csv', lines);
-  const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `rkmetter-${Date.now()}.csv`; a.click();
-  toast('CSV 已导出');
 }
 /* ══════════ 导入记录：直接读 PC 上位机导出的 CSV（Beta20 追加，用户 2026-10-11）══════════
    用户要求：「PC 里导出的 CSV 直接就能导入手机上，读它的数据，不用再转译、不用再映射；
@@ -3517,6 +3732,7 @@ $('#btnCheckFw').addEventListener('click', async () => {
     /* 机型→版本族提取。官方页混多条产品线，旧逻辑「取全文最大」会把 U1（SE 出厂固件）
        的 V1.10 错当成 RK-X3 的最新版（官方 RKX3 主固件其实停在 V1.02，V2.00 在第三方渠道）。
        按连接设备的型号选族：productName 含 SE → SE 族（U1固件），否则 X3 族（RKX3V*）。
+       productName 为空时原生会尝试标准字符串描述符回退；仍为空则靠固件版本段判。
        第三方「版本.txt」按行写「型号 版本」，如 RK-X3 V2.00 / RK-X3SE V1.10。 */
     const stS = (source && typeof source.status === 'function') ? source.status() : {};
     const family = modelFamily((stS.device || {}).productName, stS.fwVersion);
@@ -3644,9 +3860,11 @@ $('#btnAppUpdate')?.addEventListener('click', async () => {
   }
 });
 
-/* 型号 → 版本族：产品名含 SE 即 SE 族。⚠ X3 SE 的 USB 描述符 productName=null（固件没写），
-   这时用固件版本段判：U1 固件（SE 专属）占 1.01–1.19 段，X3 主固件是 1.02/1.20+/2.00
-   （1.02 两边都有历史版本，归 X3）。未连接/版本未知 → X3。 */
+/* 型号 → 版本族：产品名含 SE 即 SE 族。X3 SE 的 USB productName 有两种情况：
+   有的固件写 RK-X3SE，有的固件为空串（这时原生用标准 GET_DESCRIPTOR string iProduct
+   回退读取，仍为空才按空处理）。productName 为空时用固件版本段判：U1 固件（SE 专属）
+   占 1.01–1.19 段，X3 主固件是 1.02/1.20+/2.00（1.02 两边都有历史版本，归 X3）。
+   未连接/版本未知 → X3。 */
 function modelFamily(name, fwVer) {
   const n = (name || '').toUpperCase().replace(/[\s_-]/g, '');
   if (n.includes('SE')) return 'SE';
@@ -3770,7 +3988,7 @@ function iapPickFolder() {
     let ok = false;
     /* 把「上次成功授权的卷 uuid」传给原生：SAF 会用 EXTRA_INITIAL_URI 直接定位到那个卷。
        一加实测踩坑：手机上挂两块 U 盘时，createOpenDocumentTreeIntent() 会定位到
-       storageVolumes 里的**第一个** removable 卷 —— 可能是另一块 U 盘（B8FB-9237），
+       storageVolumes 里的**第一个** removable 卷 —— 可能是另一块 U 盘（卷 UUID 示例 <VOLUME_UUID>），
        用户在 SAF 里根本不知道该换到哪个，选错就被 Ready.TXT 校验打回。
        记住上次选对的卷，第二次起直接跳到位。 */
     try { ok = window.Ryken.iapPickFolder(localStorage.getItem('iapUuid') || ''); } catch (e) { ok = false; }
@@ -3855,7 +4073,7 @@ async function iapFinish(ok, msg) {
 }
 
 /* 当前插着的**所有**可移动卷 uuid（一加等设备可能同时挂多块 U 盘，
-   2026-10-12 实测：一加上同时有 D366-1696（功率表 IAP 盘）和 B8FB-9237（另一块 U 盘），
+   多盘实测：可能同时挂着功率表 IAP 盘和另一块 U 盘（各卷 UUID 不同），
    只取第一个会导致用户选了另一块时被误判为"选错了"。 */
 function iapRemovableUuids() {
   try {
@@ -3866,7 +4084,7 @@ function iapRemovableUuids() {
 }
 
 /* 已授权的目录是不是当前插着的某块可移动 U 盘？
-   treeUri 形如 content://.../tree/D366-1696%3A，含卷 uuid；内部存储是 primary%3A。 */
+   treeUri 形如 content://.../tree/<VOLUME_UUID>%3A，含卷 uuid；内部存储是 primary%3A。 */
 function iapFolderIsDevice() {
   const f = (window.Ryken && window.Ryken.iapFolder) ? window.Ryken.iapFolder() : '';
   if (!f) return false;
@@ -3908,7 +4126,7 @@ $('#btnUpgrade').addEventListener('click', async () => {
       return;
     }
     // ★ 授权成功的当下就验证这个卷 —— 根目录必须有 Ready.TXT（功率表 IAP 盘的唯一标志）。
-    //   一加实测踩坑：手机上挂着两块 U 盘（D366-1696 功率表 + B8FB-9237 别的），
+    //   一加实测踩坑：手机上挂着两块 U 盘（功率表 IAP 盘 + 另一块 U 盘），
     //   SAF 里用户选错一块，等点「立即升级」才发现卷里没 Ready.TXT，来回折腾。
     let list = [];
     try { list = JSON.parse(R.iapList() || '[]'); } catch (e) {}
@@ -4251,30 +4469,58 @@ function connectStateText() {
 }
 
 /* ══════════ 连接 ══════════ */
-/* ══════════ 蓝牙型号识别（2026-12-09）══════════
-   广播名一律是 RKX3-BLE，X3 和 X3 Pro 靠广播分不开。
-   官方 1.1.347 的判据（app.js:7278）：X3 没温度传感器，固件恒定上报 10000 这个
-   哨兵值；Pro 有传感器，上报真实摄氏度。所以型号只能等测量帧到了才定。
-   原生已经把结论算好放在 st.model 里（连拍 3 帧才定性），这里直接读。 */
-function bleModelName(st) {
+/* ══════════ 型号识别（蓝牙 + USB 共用）══════════
+   USB productName 可能是空串、RK-X3 或 RK-X3SE（有的固件写 SE 标记，有的没写）；
+   广播名通常是 RKX3-BLE。单靠描述符分不出全部型号，判据（官方 1.1.347 app.js:7278
+   + 信息帧 SN 格式）：
+     · 明确的 SE 描述符（RK-X3SE / RKX3SE / RK-X3 SE）→ RK-X3 SE（最高优先）
+     · 信息帧 SN 非 BCD（含 A-F，SE 是 %08X 十六进制）→ RK-X3 SE
+     · 温度 10000（无传感器哨兵）→ RK-X3
+     · 温度 1..9999（真实摄氏度）→ RK-X3 Pro
+   原生 RykenBle / RykenUsb 都已算好放在 st.model 里，这里直接读；
+   原生还没定性时，前端按描述符 SE → live 帧温度兜底，避免刚连上那 1~2 秒显示错型号。 */
+const MODEL_LABEL = { RKX3Pro: 'RK-X3 Pro', RKX3SE: 'RK-X3 SE', RKX3: 'RK-X3' };
+
+function modelLabel(st) {
   if (!st || !st.connected) return null;
+  /* 描述符明确写 SE：最高优先，压过 st.model 的温度结论与 live 温度兜底 */
+  const dn = normModelName(st.device && st.device.productName);
+  if (dn === 'RK-X3 SE') return dn;
   const m = st.model || '';
-  if (m) return m === 'RKX3Pro' ? 'RK-X3 Pro' : 'RK-X3';
-  /* 原生还没定性时，前端自己按 live 帧的温度兜一层（同一套判据），
-     避免刚连上那 1~2 秒「关于」页显示广播名。 */
+  if (m && MODEL_LABEL[m]) return MODEL_LABEL[m];
+  /* 原生还没定性：按 live 帧温度兜底（同一套判据） */
   const f = source?.live || ((store && store.size) ? store.row(store.size - 1) : null);
   if (f && isFinite(f.temp) && f.temp > 0) {
     return f.temp < 10000 ? 'RK-X3 Pro' : 'RK-X3';
   }
-  return null;                            // 还没有测量帧：保留广播名，不硬编型号
+  return dn || null;                      // 没有测量帧：描述符可归一就用，否则不硬编
 }
 
-/* 设备名统一出口：USB 用描述符 productName，蓝牙用温度判定结果 */
+/* 兼容旧调用点：蓝牙侧仍叫 bleModelName */
+function bleModelName(st) {
+  return modelLabel(st);
+}
+
+/* 描述符/广播名归一：RK-X3SE → RK-X3 SE，RKX3 → RK-X3，避免界面出现固件原始写法 */
+function normModelName(n) {
+  const u = String(n || '').toUpperCase().replace(/[\s_-]/g, '');
+  if (!u) return '';
+  if (u.includes('X3SE')) return 'RK-X3 SE';
+  if (u.includes('X3PRO')) return 'RK-X3 Pro';
+  if (u.includes('X3')) return 'RK-X3';
+  return '';
+}
+
+/* 设备名统一出口：型号判定结果优先（两条链路都适用），其次描述符/广播名 */
 function devDisplayName(st, dev) {
+  const ml = modelLabel(st);
+  if (ml) return ml;
+  const dn = normModelName(dev && dev.productName);
+  if (dn) return dn;
   if (dev && dev.productName) return dev.productName;
-  const bm = bleModelName(st);
-  if (bm) return bm;
   if (st && st.name) return st.name;      // 蓝牙广播名（RKX3-BLE）
+  const dn2 = normModelName(st && st.device && st.device.productName);
+  if (dn2) return dn2;
   return st && st.device && st.device.productName ? st.device.productName : 'RK-X3';
 }
 
@@ -4322,6 +4568,10 @@ function watchBlePick(B) {
    个别机型边配对边连会 GATT 133，所以延迟必须留。 */
 let blePinShownAddr = '';
 
+function _bleEsc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
 function showBlePin(B, d) {
   let box = document.getElementById('blePin');
   if (!box) {
@@ -4331,13 +4581,15 @@ function showBlePin(B, d) {
     document.body.appendChild(box);
   }
   const nm = d.name || 'RKX3-BLE';
+  let pin = '0000';
+  try { pin = B.blePin?.(d.addr) || '0000'; } catch {}
   box.innerHTML = [
     '<div class="bpnl-hd">首次连接请输入配对码</div>',
-    '<div class="bpnl-body">检测到蓝牙模块：<b>' + nm + '</b><br>',
-    '<span class="bpnl-addr">' + (d.addr || '—') + '</span><br>',
+    '<div class="bpnl-body">检测到蓝牙模块：<b>' + _bleEsc(nm) + '</b><br>',
+    '<span class="bpnl-addr">' + _bleEsc(d.addr || '—') + '</span><br>',
     '<span class="bpnl-tip">每台模块的配对码各不相同，配对成功后这台以后直接连接。</span></div>',
     '<input id="blePinInput" class="bpnl-input" inputmode="numeric" maxlength="16" value="',
-    (() => { try { return B.blePin?.(d.addr) || '0000'; } catch { return '0000'; } })(),
+    _bleEsc(pin),
     '" />',
     '<div class="bpnl-btns">',
     '<button class="bpnl-ok">配对并连接</button>',
@@ -4379,9 +4631,9 @@ function showBlePick(B, list) {
     '<div class="bp-hd"><b>找到 ' + list.length + ' 台功率表</b>',
     '<button class="bp-x" data-x="1">×</button></div>',
     '<div class="bp-sub">选一台连接，之后开机自动连这台</div>',
-    ...list.map(d => '<button class="bp-row" data-addr="' + (d.addr || '') + '" data-name="' + (d.name || '') + '">'
-      + '<span class="bp-nm">' + (d.name || 'RKX3-BLE') + '</span>'
-      + '<span class="bp-mt">' + (d.addr || '—') + ' · ' + (d.rssi | 0) + ' dBm</span></button>'),
+    ...list.map(d => '<button class="bp-row" data-addr="' + _bleEsc(d.addr || '') + '" data-name="' + _bleEsc(d.name || '') + '">'
+      + '<span class="bp-nm">' + _bleEsc(d.name || 'RKX3-BLE') + '</span>'
+      + '<span class="bp-mt">' + _bleEsc(d.addr || '—') + ' · ' + (d.rssi | 0) + ' dBm</span></button>'),
   ].join('');
   box.classList.add('on');
   box.onclick = (e) => {
@@ -4396,11 +4648,39 @@ function showBlePick(B, list) {
   };
 }
 
+/* 右上角连接胶囊链路图标：蓝牙符号 / USB 符号（内联 SVG，currentColor 跟随主题） */
+const LINK_ICONS = {
+  ble: '<svg viewBox="5.8 0.6 12.4 22.8" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5l11 11L12 23V1l5.5 5.5-11 11"/></svg>',
+  usb: '<svg viewBox="3.2 2 17.6 20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="19" r="2.1"/><path d="M12 16.9V3.4"/><path d="M9.3 6.2L12 3.4l2.7 2.8"/><path d="M12 13.2l4.4-4.4"/><circle cx="17" cy="8.2" r="1.6"/><path d="M12 15.4L7.4 10.8"/><rect x="5.6" y="7.6" width="3.2" height="3.2" rx=".5"/></svg>',
+};
+function currentLinkKind(st) {
+  if (window.__rykenLink === 'ble') return 'ble';
+  if (window.__rykenLink === 'usb') return 'usb';
+  if (st && st.link === 'ble') return 'ble';
+  try { if (st && st.device && st.device.bleName && !st.device.vid) return 'ble'; } catch {}
+  return 'usb';
+}
+function syncConnPillIcon(state, st) {
+  const pill = document.getElementById('connPill');
+  const ico = document.getElementById('connIco');
+  if (!pill || !ico) return;
+  const kind = currentLinkKind(st);
+  pill.classList.remove('link-ble', 'link-usb');
+  if (state === 'on') pill.classList.add(kind === 'ble' ? 'link-ble' : 'link-usb');
+  if (state === 'on') {
+    if (ico.dataset.kind !== kind) { ico.innerHTML = LINK_ICONS[kind] || ''; ico.dataset.kind = kind; }
+  } else {
+    ico.innerHTML = ''; ico.dataset.kind = '';
+  }
+}
+
 function setConn(state, text, dev) {
   connected = state === 'on';
   appLog(`连接状态: ${text}`);
   $('#connPill').classList.toggle('on', connected);
   $('#connText').textContent = text;
+  let _st = null; try { _st = source?.status?.() || null; } catch {}
+  syncConnPillIcon(state, _st);
   if (dev) {
     $('#devName').textContent = dev.name || '—';
     $('#devSn').textContent = dev.sn || '—';
@@ -4418,15 +4698,29 @@ function updateAbout() {
   try { st = source?.status?.() || null; } catch {}
   /* 演示模式（且未被真机接管）→ 显示固定假设备信息，避免真机 SN 进截图 */
   const dm = (source?.demo && !source?._realTakeover) ? DEMO_DEVICE : null;
-  /* 型号：蓝牙走温度判定（X3 恒 10000 → RK-X3；真实温度 → RK-X3 Pro），
-     USB 走描述符 productName。拿不到就显示广播名，不硬编。 */
-  const isBle = !!(source && source.R && source.R.__ble);
-  const model = isBle ? bleModelName(st) : null;
+  /* 型号：蓝牙与 USB 统一走温度/SN 判定（X3 恒 10000 → RK-X3；真实温度 → RK-X3 Pro；
+     SN 非 BCD → RK-X3 SE），拿不到才退回描述符/广播名，不硬编。 */
+  const model = modelLabel(st);
   set('aboutDevName', dm ? dm.name : (model || devDisplayName(st, st?.device)));
   set('aboutSn', dm ? dm.sn : (st?.productSn || null));
   set('aboutFw', dm ? dm.version : (st?.fwVersion || null));
   set('aboutUsb', st?.device ? `${st.device.vidHex || '?'}:${st.device.pidHex || '?'}` : null);
 }
+
+/* 型号滞后刷新：连接建立时可能只有描述符/广播名（RK-X3 或空），3 帧测量帧后原生才定性。
+   这里每秒比对一次，型号一定下来就同步顶栏与「关于」页，不等下一次 setConn。 */
+let _lastModelShown = '';
+setInterval(() => {
+  let st; try { st = source?.status?.() || null; } catch { return; }
+  if (!st) return;
+  if (!st.connected) { _lastModelShown = ''; return; }
+  if (source?.demo && !source?._realTakeover) return;
+  const ml = modelLabel(st);
+  if (!ml || ml === _lastModelShown) return;
+  _lastModelShown = ml;
+  const dn = $('#devName'); if (dn && dn.textContent !== ml) dn.textContent = ml;
+  const an = $('#aboutDevName'); if (an && an.textContent !== ml) an.textContent = ml;
+}, 1000);
 
 /* ══════════ 沉浸 / 全面屏：原生把 状态栏·导航栏·左右挖孔 的尺寸传进来，页面自己垫
    左/右是给「左挖孔 / 右挖孔 / 刘海」用的 —— 横屏时挖孔在侧边，内容必须让开，
@@ -4471,6 +4765,8 @@ async function boot() {
   startDebugPanel();
   queueFitPortraitLive();                 // 竖屏实时页曲线高度适配（字体加载后再校一次）
   setTimeout(queueFitPortraitLive, 700);
+  /* 所有模块级声明此时都已就绪：补刷一次链路面板（原来放在顶层 1781 行会触发 TDZ） */
+  try { bleUiTick(); } catch (e) { appLog('bleUiTick 启动失败: ' + e.message); }
 }
 
 /* ══════════ 蓝牙桥适配层（2026-12-09 恢复并改自动）══════════
@@ -4565,7 +4861,7 @@ async function bootAndroid() {
 
   /* ★ 有线/蓝牙自动切换（2026-12-09）：
      插上线 → 切回有线；拔线连续 3 次采样（约 4.5 s）都没 USB、且连过蓝牙 → 切蓝牙。
-     切换靠重载完成：两条链路共用同一套帧，代价只是中间丢几秒。
+     切换仍用重载；Store 非空时保留当前页面，防止整段记录丢失。
      会话内最多切 8 次，防接触不良把页面刷成幻灯片。 */
   {
     let missUsb = 0, switching = false;
@@ -4576,13 +4872,20 @@ async function bootAndroid() {
       return true;
     };
     const go = (msg) => {
-      if (switching) return;
+      if (switching || !allowRecordDiscard('自动切换链路', true)) return;
       switching = true;
       toast(msg, 1600);
-      setTimeout(() => location.reload(), 600);
+      setTimeout(() => {
+        if (allowRecordDiscard('自动切换链路', true)) location.reload();
+        else switching = false;
+      }, 600);
     };
     setInterval(() => {
       if (switching) return;
+      if (store.size) {
+        if (autoLink() !== (as.link === 'usb')) allowRecordDiscard('自动切换链路', true);
+        return;
+      }
       const usb = autoLink();
       if (usb && as.link === 'ble') { if (bump()) go('检测到 USB，切回有线链路…'); return; }
       if (!usb && as.link === 'usb') {

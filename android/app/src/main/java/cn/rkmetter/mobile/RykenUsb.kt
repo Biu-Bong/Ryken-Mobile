@@ -31,13 +31,17 @@ import java.util.Locale
  *     AA 0C FF "ready32" A1 20  启动测量流（单发约 4.5 秒窗口，会自动停）
  *     AA 06 06 01 A6 97         1Hz 心跳，持续续期（官方一直发，断则 ~5s 后停流）
  *     AA 0A 00 1A 0A 09 0B 0F 5A 45  查询设备信息
- *   设备→主机：同步头 0x55；0x1B=测量帧（大端 f32 电压/电流，~167Hz），
- *              0x1A=信息帧（BCD 压缩 SN）
+ *   设备→主机：同步头 0x55；[i+1]=总长（旧固件 0x1B / 新固件 0x21、0x22），
+ *              [i+2]=类型（0x20=测量帧，大端 f32 电压/电流，~250Hz；0x00=信息帧，BCD 压缩 SN）。
+ *              ⚠ 判类型只能看 [i+2]，[i+1] 是长度，不能拿来当类型（V2.02 的 34B 帧是 55 22 20）。
  */
 object RykenUsb {
     const val VID = 0x2E3C
     const val PID = 0xAF03
     const val REPORT_LEN = 65
+    /** 设备→主机帧的类型字节（[i+2]）：总长 [i+1] 会随固件变（27/33/34B），类型字节不变 */
+    private const val KIND_MEAS = 0x20
+    private const val KIND_INFO = 0x00
     private const val ACTION_PERM = "cn.rkmetter.mobile.USB_PERMISSION"
     private const val TAG = "RykenUsb"
 
@@ -134,15 +138,30 @@ object RykenUsb {
     /** 信息帧完整 hex（最后一次）：版本字段溯源用 */
     @Volatile var infoFrameHex: String = ""
 
-    /** 测量帧（0x1B）计数：魔数扫描的命中判据 */
+    /** 测量帧计数（类型字节 0x20）：魔数扫描的命中判据 */
     @Volatile var measTotal: Long = 0
+
+    /** 型号（与蓝牙同一套判据）：RKX3Pro / RKX3 / RKX3SE；未定性为空串 */
+    @Volatile var modelName: String = ""
+    /** 最近一帧测量帧里的温度原始值（10000 = 无传感器哨兵） */
+    @Volatile var lastTemp: Int = -1
+    private var tempSamples = 0
+    private var zeroSamples = 0
+    private var zeroSinceMs = 0L
     @Volatile var curEp: String = ""
 
     private var thread: Thread? = null
     private var hbThread: Thread? = null
+    /** 流代次：每次 startStream 自增，旧读线程退出时不允许把新流的 running 清成 false */
+    @Volatile private var streamGen = 0L
+    /** OUT 通道卡死计数（连续取消后重建 URB 的次数），用于诊断 */
+    @Volatile var outCancelCount: Long = 0L
+        private set
+    private var outReqRef: UsbRequest? = null
+    private var inReqRef: UsbRequest? = null
 
     @Volatile private var lastFrameAtMs = 0L
-    /** 最近一个测量帧（0x1B）时刻：心跳补发 START 的判据，避免被 0x1A 应答帧误导 */
+    /** 最近一个测量帧（类型 0x20）时刻：心跳补发 START 的判据，避免被信息帧误导 */
     @Volatile private var lastMeasAtMs = 0L
 
     /** 待取走的帧队列（JS 侧轮询消费） */
@@ -166,6 +185,7 @@ object RykenUsb {
     @Volatile private var lastRecoverAt = 0L
     /** 重连退避：60s → 120s → 240s → 300s（收到测量帧即复位） */
     @Volatile private var recoverBackoff = 60000L
+    @Volatile private var lastWdQueueCount = 0
     /** 本进程内是否出过测量帧。出过就绝不再跑参数扫描 ——
         扫描会改 START 魔数，把本来正常的表带进半死态（2026-10-22 一加实测：166fps → 1 帧/7s）。 */
     @Volatile private var everMeas = false
@@ -221,7 +241,10 @@ object RykenUsb {
         try { c.controlTransfer(0x02, 0x01, 0x0000, epAddr, null, 0, 500) >= 0 } catch (_: Exception) { false }
 
     val isOpen: Boolean get() = conn != null
-    val deviceName: String get() = device?.productName?.takeIf { it.isNotBlank() } ?: "RK-X3"
+    /** 解析出的 USB 产品字符串（优先 UsbDevice.productName，空则 GET_DESCRIPTOR iProduct 回退） */
+    @Volatile private var descriptorProductName: String = ""
+    val deviceName: String get() = descriptorProductName.takeIf { it.isNotBlank() }
+        ?: device?.productName?.takeIf { it.isNotBlank() } ?: "RK-X3"
 
     var onStateChanged: (() -> Unit)? = null
 
@@ -292,7 +315,7 @@ object RykenUsb {
            缺口从「整段后台」缩到「十几秒」。
            · 只在记录中工作 —— 非记录态设备不回流属正常，不能乱重连
            · 60s 起、逐次翻倍退避到 5 分钟，收到**测量帧**即复位（防重连风暴）
-           ⚠ 判据必须是测量帧（0x1B），不能是「任意帧」：设备半死时会零星回 0x1A 应答帧，
+           ⚠ 判据必须是测量帧（类型 0x20），不能是「任意帧」：设备半死时会零星回信息帧，
              每 7 秒来一帧就把 lastFrameAtMs 刷新掉，静默永远到不了 15 秒 —— 看门狗形同虚设。
              2026-10-22 一加实测：后台回来只剩 1 帧/7s，看门狗一次都没触发。 */
         Thread {
@@ -301,8 +324,17 @@ object RykenUsb {
                 try {
                     if (!running || !recordingActive || recovering) continue
                     val now = System.currentTimeMillis()
-                    val ref = if (lastMeasAtMs > 0) lastMeasAtMs else lastFrameAtMs
+                    /* 任一帧（测量/信息）在进都说明 USB 管道活着：此前只看 lastMeasAtMs，
+                       后台 WebView 被冻结/帧格式短暂非 0x20 时，队列明明在涨却被判静默 57s 强拆连接 */
+                    val ref = maxOf(lastMeasAtMs, lastFrameAtMs)
                     val silent = now - ref
+                    val qNow = queuedFrames
+                    if (qNow > lastWdQueueCount) {
+                        lastWdQueueCount = qNow
+                        if (silent < 45000) { recoverBackoff = 60000L; continue }
+                    } else {
+                        lastWdQueueCount = qNow
+                    }
                     if (silent < 15000) { recoverBackoff = 60000L; continue }
                     if (now - lastRecoverAt < recoverBackoff) continue
                     lastRecoverAt = now
@@ -371,6 +403,37 @@ object RykenUsb {
         } catch (_: Exception) {}
     }
 
+    /**
+     * 深度恢复一加/MTK 的 Type-C USB 主机角色（仅手动触发调用）：
+     * 当 DRP 双方互抢 Sink（preferred_role=sink / typec_role=TrySNK）导致 Attached.SRC 后 VBUS 掉 0、无 USB 子设备时，
+     * 通过 root 将 preferred_role 设为 source，并执行一次干净的 role none → host 重置。
+     * 非 root 或未授权时立即返回说明，绝不重试刷屏。
+     */
+    fun fixUsbHostRole(): String {
+        val cmds = "PR=/sys/class/typec/port0/preferred_role\n" +
+            "DR=/sys/class/typec/port0/data_role\n" +
+            "R=/sys/class/usb_role/16701000.usb0-role-switch/role\n" +
+            "[ -f \$PR ] && echo source > \$PR\n" +
+            "if [ -f \$R ]; then echo none > \$R; sleep 1; echo host > \$R; fi\n" +
+            "sleep 1\n" +
+            "echo PR=\$(cat \$PR 2>/dev/null) DR=\$(cat \$DR 2>/dev/null) ROLE=\$(cat \$R 2>/dev/null) DEV=\$(ls /sys/bus/usb/devices 2>/dev/null | tr '\\n' ',')"
+        return try {
+            val pb = ProcessBuilder("su", "-c", cmds)
+            pb.redirectErrorStream(true)
+            val p = pb.start()
+            val out = p.inputStream.bufferedReader().readText()
+            val exited = p.waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
+            if (!exited) { p.destroy(); return "su 超时未返回（未授予 root 或需手动授权）" }
+            val text = "root 角色修复(exit=${p.exitValue()}): " + out.trim().replace('\n', ' ')
+            addSysEvent("USB深度修复: $text")
+            text
+        } catch (e: Exception) {
+            val msg = "root 不可用（${e.javaClass.simpleName}: ${e.message?.take(40)}）"
+            addSysEvent("USB深度修复失败: $msg")
+            msg
+        }
+    }
+
     fun release(ctx: Context) {
         try { ctx.unregisterReceiver(permReceiver) } catch (_: Exception) {}
         close()
@@ -386,6 +449,42 @@ object RykenUsb {
         }
     }
 
+    /** 某些 X3 SE 固件把型号直接写入 USB productName（如 RK-X3SE）；
+     *  该型号标记比温度/SN 弱依赖，连接建立时先据此定型。 */
+    private fun usbDescriptorModel(d: UsbDevice, product: String? = null): String {
+        val p = product ?: try { d.productName ?: "" } catch (_: Throwable) { "" }
+        return ModelRules.descriptorModel(p)
+    }
+
+    /** 设备描述符偏移 15 是 iProduct 字符串索引（bLength=18；rawDescriptors 可能含配置描述符） */
+    private fun readIProduct(c: UsbDeviceConnection): Int = try {
+        val r = c.rawDescriptors
+        if (r != null && r.size >= 18 && (r[0].toInt() and 0xFF) >= 18) r[15].toInt() and 0xFF else 0
+    } catch (_: Exception) { 0 }
+
+    /**
+     * 只读 GET_DESCRIPTOR(STRING, index=iProduct) 回退：
+     * 部分 X3 SE 固件没在设备描述符里写 iProduct，Android 的 UsbDevice.productName 会是 null/空串。
+     * 这里在设备打开后按 USB 2.0 标准请求读一次字符串描述符（bmRequestType=0x80,
+     * bRequest=0x06, wValue=(0x03 shl 8) or iProduct, wIndex=0x0409 英文），
+     * 并严格校验 bLength / bDescriptorType / UTF-16LE，解析失败返回空串。
+     */
+    private fun readProductString(c: UsbDeviceConnection, iProduct: Int): String {
+        if (iProduct <= 0) return ""
+        return try {
+            val buf = ByteArray(255)
+            val n = c.controlTransfer(0x80, 0x06, 0x0300 or (iProduct and 0xFF), 0x0409, buf, buf.size, 500)
+            if (n < 4) "" else ModelRules.decodeUsbStringDescriptor(buf, n) ?: ""
+        } catch (_: Exception) { "" }
+    }
+
+    /** 设备描述符 productName 为空时，用 iProduct 字符串描述符回退；非空直接用。 */
+    private fun resolveProductName(c: UsbDeviceConnection, d: UsbDevice, iProduct: Int): String {
+        val fromDevice = try { d.productName ?: "" } catch (_: Throwable) { "" }
+        if (fromDevice.isNotBlank()) return fromDevice
+        return readProductString(c, iProduct)
+    }
+
     fun describe(d: UsbDevice): JSONObject {
         val o = JSONObject()
         o.put("vid", d.vendorId)
@@ -393,7 +492,8 @@ object RykenUsb {
         o.put("vidHex", String.format(Locale.US, "0x%04X", d.vendorId))
         o.put("pidHex", String.format(Locale.US, "0x%04X", d.productId))
         o.put("deviceName", d.deviceName)
-        o.put("productName", d.productName ?: "")
+        val resolved = try { d.productName?.takeIf { it.isNotBlank() } ?: "" } catch (_: Throwable) { "" }
+        o.put("productName", resolved.ifEmpty { descriptorProductName })
         o.put("manufacturer", d.manufacturerName ?: "")
         o.put("isRyken", d.vendorId == VID && d.productId == PID)
         try { o.put("serial", d.serialNumber ?: "") } catch (_: SecurityException) { o.put("serial", "") }
@@ -503,6 +603,23 @@ object RykenUsb {
         infoRaw = ByteArray(0)
         infoTail = ""
         infoFrameHex = ""
+        /* X3 SE 的 USB productName 有两种写法：直接写 RK-X3SE，或设备描述符里没写 iProduct
+           （Android 的 d.productName 为 null/空串）。后者用标准只读 GET_DESCRIPTOR string
+           iProduct 回退读取（严格校验长度/type/UTF-16LE）。
+           连接建立时先据此定型，信息帧/温度判据随后只在非 SE 时覆盖。 */
+        val iProduct = readIProduct(c)
+        val resolvedProduct = resolveProductName(c, d, iProduct)
+        descriptorProductName = resolvedProduct
+        modelName = usbDescriptorModel(d, resolvedProduct)
+        if (modelName.isNotEmpty()) {
+            addSysEvent("型号识别: USB 描述符 productName=$resolvedProduct 命中 SE → RK-X3 SE")
+        } else if (resolvedProduct.isNotEmpty() && resolvedProduct != (try { d.productName ?: "" } catch (_: Throwable) { "" })) {
+            addSysEvent("USB productName 回退: GET_DESCRIPTOR iProduct=$iProduct → $resolvedProduct")
+        }
+        lastTemp = -1
+        tempSamples = 0
+        zeroSamples = 0
+        zeroSinceMs = 0L
         bcdDevice = readBcdDevice(c)
 
         // HID 设备必须显式设空闲率，否则可能一直不推报告（Windows 侧由 HID 驱动代劳）
@@ -525,8 +642,12 @@ object RykenUsb {
      */
     @Volatile var probeResult: String = ""
 
-    fun probe() {
+    fun probe(force: Boolean = false) {
         val c = conn ?: run { probeResult = "未连接"; return }
+        if (running && !force) {
+            probeResult = "读流运行中，已跳过控制传输探针（避免 GET_REPORT 超时/STALL 干扰 HID 流；可停止读流后手动执行）"
+            return
+        }
         val f = candidates.getOrNull(candIdx)?.first ?: run { probeResult = "无接口"; return }
         val sb = StringBuilder()
         val buf = ByteArray(REPORT_LEN)
@@ -664,6 +785,12 @@ object RykenUsb {
         conn = null; device = null
         candidates = mutableListOf(); candIdx = 0
         synchronized(qLock) { queue.clear() }
+        descriptorProductName = ""
+        modelName = ""
+        lastTemp = -1
+        tempSamples = 0
+        zeroSamples = 0
+        zeroSinceMs = 0L
     }
 
     fun onDetached() {
@@ -772,7 +899,7 @@ object RykenUsb {
     /**
      * 队列满时的抽稀（调用方必须持有 qLock）。
      *
-     * 只抽测量帧（0x1B）的一半，信息帧/PD 事件帧全部保留 —— 后者本来就稀少，
+     * 只抽测量帧（类型 0x20）的一半，信息帧/PD 事件帧全部保留 —— 后者本来就稀少，
      * 抽掉会丢 SN、固件号、PD 报文。抽稀后时间轴保持连续（只是点变稀），
      * 而"丢最老的一帧"会在曲线上留下整段空洞，正是用户看到的「记录断了」。
      */
@@ -782,7 +909,7 @@ object RykenUsb {
         val it = queue.iterator()
         while (it.hasNext()) {
             val f = it.next()
-            val isMeas = f.data.size >= 2 && (f.data[1].toInt() and 0xFF) == 0x1B
+            val isMeas = isMeasFrame(f.data)
             if (!isMeas) continue
             if (measIdx % 2 == 1) { it.remove(); removed++ }
             measIdx++
@@ -810,7 +937,7 @@ object RykenUsb {
             if (sniffer.size >= snifferMax) sniffer.pollFirst()
             sniffer.addLast(b)
         }
-        if (b.size >= 2 && (b[1].toInt() and 0xFF) != 0x1B) {
+        if (!isMeasFrame(b)) {
             synchronized(infoFrames) {
                 if (infoFrames.size >= infoMax) infoFrames.pollFirst()
                 infoFrames.addLast(b)
@@ -825,10 +952,11 @@ object RykenUsb {
             recentFrames.addLast(hex(b) + frameVI(b))
         }
         lastFrameAtMs = System.currentTimeMillis()
-        if (frameVI(b).isNotEmpty()) {
+        if (isMeasFrame(b)) {
             lastMeasAtMs = System.currentTimeMillis()
             everMeas = true
             measTotal++
+            sniffModel(b)
         }
         frameTotal++
         frameCount++
@@ -854,6 +982,7 @@ object RykenUsb {
         val c = conn ?: run { lastError = "还没连接"; lastStartOk = "no-conn"; addSysEvent("startStream失败: 没连接"); return false }
         if (candidates.isEmpty()) { lastError = "没有输入端点"; lastStartOk = "no-endpoint"; addSysEvent("startStream失败: 没有输入端点"); return false }
         running = true
+        val myGen = synchronized(openLock) { streamGen++; streamGen }
         frameCount = 0; fpsWindowStart = System.currentTimeMillis()
         readTries = 0; readTimeouts = 0; frameTotal = 0; lastRet = 0
         rwTimeout = 0; rwZero = 0; rwExc = 0
@@ -874,14 +1003,16 @@ object RykenUsb {
 
         thread = Thread {
             try {
-                if (readMode == "UsbRequest") requestLoop(c, pkt) else bulkLoop(c, pkt)
+                if (readMode == "UsbRequest") requestLoop(c, pkt, myGen) else bulkLoop(c, pkt, myGen)
             } catch (e: Throwable) {
                 lastError = "读线程异常: $e"
                 Log.e(TAG, "读线程异常", e)
             }
-            running = false
+            synchronized(openLock) {
+                if (streamGen == myGen) running = false
+            }
             dumpDiag(true)
-            Log.i(TAG, "读流结束")
+            Log.i(TAG, "读流结束 gen=$myGen cur=$streamGen")
         }.also { it.isDaemon = true; it.start() }
 
         // ── 开流：官方协议 = 查询信息 + START，之后 1Hz KEEPALIVE 续期 ──
@@ -901,7 +1032,7 @@ object RykenUsb {
             //      官方节奏是 INFO→INFO→START(隔 2ms)，这里每两拍 INFO 跟一发 START。
             var infoTries = 0
             var startTries = 0
-            while (running && !handshakeDone) {
+            while (running && streamGen == myGen && !handshakeDone) {
                 infoTries++
                 sendReport(CMD_INFO)
                 if (infoTries % 4 == 1) addSysEvent("INFO重发 #$infoTries")
@@ -915,14 +1046,14 @@ object RykenUsb {
                 }
             }
             if (running) addSysEvent("握手完成（INFO重试 $infoTries 次，START 补发 $startTries 次）")
-            while (running) {
+            while (running && streamGen == myGen) {
                 try { Thread.sleep(1000) } catch (_: Exception) { break }
-                if (!running) break
+                if (!running || streamGen != myGen) break
                 if (sweeping) continue   // 扫描期间心跳暂停，避免旧魔数污染命中判定
                 val now = System.currentTimeMillis()
                 sendReport(CMD_KEEPALIVE)
                 // 流寿命 ~4.5s：若已 2.5s 没有测量帧，补一枪 START 重新开流
-                // （判据用 0x1B 测量帧时刻，0x1A 应答帧不算，否则探针会抑制补发）
+                // （判据用测量帧（类型 0x20）时刻，信息帧不算，否则探针会抑制补发）
                 if (now - lastMeasAtMs > 2500) {
                     sendReport(currentStartCmd())
                 }
@@ -949,7 +1080,7 @@ object RykenUsb {
      *  要点：始终保持「一个 URB 在飞」。只在 transfer 完成（请求已出队）后才再次 queue，
      *  绝不在超时路径上 cancel 后立刻 re-queue —— 那样会撞上
      *  IllegalStateException: this request is currently queued，读线程直接死掉。 */
-    private fun requestLoop(c: UsbDeviceConnection, pkt: Int) {
+    private fun requestLoop(c: UsbDeviceConnection, pkt: Int, myGen: Long) {
         val (ifx, ep) = candidates[candIdx]
 
         // 找 OUT 端点（命令通道）
@@ -982,55 +1113,70 @@ object RykenUsb {
 
         // OUT 请求也由本线程独占，杜绝与 sendReport 抢 requestWait
         var outReq: UsbRequest? = null
-        epOut?.let {
+        fun rebuildOutReq(): UsbRequest? {
+            try { outReq?.close() } catch (_: Exception) {}
             val o = UsbRequest()
-            if (o.initialize(c, it)) { outReq = o; lastSendInfo = "out-ready" }
-            else lastSendInfo = "out-init-fail"
+            val ok = epOut?.let { o.initialize(c, it) } ?: false
+            if (!ok) { try { o.close() } catch (_: Exception) {};
+                return null }
+            return o
         }
+        epOut?.let {
+            outReq = rebuildOutReq()
+            lastSendInfo = if (outReq != null) "out-ready" else "out-init-fail"
+        }
+        outReqRef = outReq
+        inReqRef = req
         val outBuf = ByteBuffer.allocate(64)
         var outBusy = false
         var outBusySince = 0L
-        /* 连续 requestWait 异常计数（2026-10-24 审核）：异常分支原来只累加 rwExc、不退出循环，
-           连接被 close() 或设备拔出后 requestWait 会立刻反复抛 → 无 sleep 忙等把 CPU 打满，
-           而且 running 仍是 true，看门狗和 onResume 自愈都判断不到流已经死了。 */
+        var outBusyBuf: ByteArray? = null
         var excRun = 0
 
-        while (running) {
+        while (running && streamGen == myGen) {
             // 有命令且 OUT 空闲 → 排队发出
             if (!outBusy && outReq != null) {
                 var cmd: ByteArray? = null
                 synchronized(outLock) { if (pendingOut.isNotEmpty()) cmd = pendingOut.pollFirst() }
                 if (cmd != null) {
+                    // 心跳包 64 字节整包入队；不足 64B 补零
                     outBuf.clear()
-                    outBuf.put(cmd); outBuf.flip()
+                    outBuf.put(cmd, 0, minOf(cmd.size, outBuf.capacity())); outBuf.flip()
                     if (outReq!!.queue(outBuf)) {
                         outBusy = true; outBusySince = System.currentTimeMillis()
+                        outBusyBuf = cmd
                         lastSendInfo = "queued"
                     } else {
                         lastSendInfo = "out-queue-fail"
+                        // queue 失败也重建一次 outReq，防止 URB 句柄进入坏状态
+                        outReq = rebuildOutReq()
+                        outReqRef = outReq
                     }
                 }
             }
-            // OUT 卡住超过 3 秒就取消，避免阻塞后续命令
-            if (outBusy && System.currentTimeMillis() - outBusySince > 3000) {
+            // OUT 卡住超过 1.5s：取消后必须重建 UsbRequest（旧逻辑取消后直接复用同一个 URB 会连续超时）
+            if (outBusy && System.currentTimeMillis() - outBusySince > 1500) {
                 try { outReq?.cancel() } catch (_: Exception) {}
                 outBusy = false
-                lastSendInfo = "out-timeout"
-                addSysEvent("OUT超时取消")
+                outCancelCount++
+                outReq = rebuildOutReq()
+                outReqRef = outReq
+                lastSendInfo = "out-timeout-rebuilt"
+                // 被卡住的若是关键握手/START 命令，放回队首重发（心跳不重发）
+                if (outBusyBuf != null && !isKeepalive(outBusyBuf!!)) {
+                    synchronized(outLock) {
+                        if (pendingOut.size < 16) pendingOut.addFirst(outBusyBuf!!)
+                    }
+                }
+                if (outCancelCount % 3L == 1L) addSysEvent("OUT超时取消并重建通道(累计${outCancelCount})")
             }
 
-            // ⚠ 这里必须量墙钟：vivo 日志里 tries 高达 341/s，而 requestWait(300ms)
-            //   若真在阻塞最多只能有 ~3/s。不量时间就无法证明「它到底等了没有」。
             val tWait0 = System.nanoTime()
             var r: UsbRequest? = null
             try {
-                // 扫描期间缩短等待窗口，把 OUT 命令的吞吐从 ~3/s 提到 ~35/s
                 val waitMs = if (sweeping) 25L else 300L
                 r = if (Build.VERSION.SDK_INT >= 26) c.requestWait(waitMs) else c.requestWait()
             } catch (e: java.util.concurrent.TimeoutException) {
-                // ⚠ requestWait(long) 的超时是**抛 TimeoutException**，不是返回 null（javap 实证）。
-                //   这是"设备在 NAK"的正常表现，不能当故障塞进 sysEvents ——
-                //   否则设备一沉默，80 条环形缓冲 24 秒就被刷满，真事件全被挤掉。
                 rwTimeout++
             } catch (e: Exception) {
                 rwExc++
@@ -1039,7 +1185,7 @@ object RykenUsb {
                 if (excRun >= 20) {
                     lastError = "requestWait 连续异常 ${excRun} 次: ${e.message}"
                     addSysEvent(lastError)
-                    running = false      // 线程要退了，流状态必须归位，否则上层以为还在跑
+                    if (streamGen == myGen) running = false
                     break
                 }
             }
@@ -1060,8 +1206,6 @@ object RykenUsb {
                         maybeHandshake(copy)
                         emitFrame(copy)
                     } else {
-                        // 请求**立刻完成但 0 字节**。URB 错误状态在 Android 侧读不到，
-                        // 所以只能靠端点 HALT 位来间接判定「设备回零长包」还是「端点被 STALL」。
                         readTimeouts++; rwZero++; zeroRun++
                         if (zeroRun > zeroRunMax) zeroRunMax = zeroRun
                         if (zeroRun % 300L == 0L) {
@@ -1078,42 +1222,45 @@ object RykenUsb {
                             dumpDiag(true)
                         }
                     }
-                    bb.clear()
-                    if (!req.queue(bb)) {
-                        Log.w(TAG, "queue 失败，重建 UsbRequest")
-                        addSysEvent("IN queue失败，重建 UsbRequest")
-                        try { req.close() } catch (_: Exception) {}
-                        val nr = UsbRequest()
-                        if (!nr.initialize(c, ep)) { lastError = "重建 UsbRequest 失败"; break }
-                        req = nr
-                        if (!req.queue(bb)) { lastError = "重建后 queue 失败"; break }
+                    if (running && streamGen == myGen) {
+                        bb.clear()
+                        if (!req.queue(bb)) {
+                            Log.w(TAG, "queue 失败，重建 UsbRequest")
+                            addSysEvent("IN queue失败，重建 UsbRequest")
+                            try { req.close() } catch (_: Exception) {}
+                            val nr = UsbRequest()
+                            if (!nr.initialize(c, ep)) { lastError = "重建 UsbRequest 失败"; if (streamGen == myGen) running = false; break }
+                            req = nr
+                            inReqRef = req
+                            if (!req.queue(bb)) { lastError = "重建后 queue 失败"; if (streamGen == myGen) running = false; break }
+                        }
                     }
                 }
-                // ⚠ 必须判 outReq != null：Kotlin 的 === 在两边都是 null 时也成立
                 outReq != null && r === outReq -> {
                     outBusy = false
                     outLastMs = System.currentTimeMillis() - outBusySince
                     if (outLastMs > outMaxMs) outMaxMs = outLastMs
-                    // UsbRequest 无 getStatus()，只能看耗时：3s 卡死由上面的 out-timeout 兜。
-                    // position 在 OUT 方向是否回填无保证 → 不作为「发了几个字节」的判据。
                     lastSendInfo = "out-done(${outLastMs}ms pos=${outBuf.position()})"
+                    outBusyBuf = null
                 }
-                r == null -> { lastRet = -4 }   // requestWait 正常不返回 null（超时是抛异常）
+                r == null -> { lastRet = -4 }
                 else -> { /* 其他请求完成，忽略 */ }
             }
-            if (r != null) excRun = 0           // 正常拿到完成事件 → 连续异常计数归零
+            if (r != null) excRun = 0
             dumpDiag()
         }
         try { req.close() } catch (_: Exception) {}
         try { outReq?.close() } catch (_: Exception) {}
-        addSysEvent("读线程退出: running=$running lastRet=$lastRet frames=$frameTotal")
+        if (inReqRef === req) inReqRef = null
+        if (outReqRef === outReq) outReqRef = null
+        addSysEvent("读线程退出: gen=$myGen running=$running lastRet=$lastRet frames=$frameTotal")
     }
 
     /** 批量端点：bulkTransfer */
-    private fun bulkLoop(c: UsbDeviceConnection, pkt: Int) {
+    private fun bulkLoop(c: UsbDeviceConnection, pkt: Int, myGen: Long) {
         val buf = ByteArray(pkt)
         var stall = 0
-        while (running) {
+        while (running && streamGen == myGen) {
             val (_, ep) = candidates[candIdx]
             val n = try { c.bulkTransfer(ep, buf, buf.size, 400) } catch (e: Exception) { -2 }
             readTries++
@@ -1139,13 +1286,18 @@ object RykenUsb {
     }
 
     fun stopStream() {
-        running = false
-        // ⚠ 必须等读线程真正退出，才能安全关闭连接；
-        //   提前 conn.close() 会撞上在飞的 requestWait → SIGSEGV（一加实测）
-        thread?.join(2500)
+        synchronized(openLock) {
+            running = false
+            streamGen++
+        }
+        // 取消在飞 URB 让 requestWait 立即返回，再等待线程退出，避免 2.5s 超时后线程没退干净又开新流
+        try { inReqRef?.cancel() } catch (_: Exception) {}
+        try { outReqRef?.cancel() } catch (_: Exception) {}
+        thread?.join(1500)
         thread = null
-        hbThread?.join(1500)
+        hbThread?.join(1000)
         hbThread = null
+        synchronized(outLock) { pendingOut.clear() }
     }
 
     // ── 调试用：换端点、用 UsbRequest 试读 ────────────────
@@ -1376,11 +1528,13 @@ object RykenUsb {
         //   而 tryExtractSn 走 syncIndex —— 帧里一旦多一个前缀字节（PC 65B 格式），两者结论会互相打架。
         val i = syncIndex(f)
         if (i < 0 || f.size < i + 26) return
-        if ((f[i + 1].toInt() and 0xFF) != 0x1A) return
+        if (!isInfoFrame(f)) return
         handshakeDone = true
         val conn = f[i + 3].toInt() and 0xFF
-        val hw = f[i + 20].toInt() and 0xFF
-        val sw = f[i + 21].toInt() and 0xFF
+        var hw = f[i + 20].toInt() and 0xFF
+        var sw = f[i + 21].toInt() and 0xFF
+        /* 版本字节疑似对调：HW 落在 1..99 且 SW 落在 100..254 时按对调显示（BLE 同逻辑） */
+        if (sw in 1..99 && hw in 100..254) { val tmp = sw; sw = hw; hw = tmp }
         infoRaw = f.copyOfRange(i, f.size)
         infoTail = hex(f.copyOfRange(i + 20, minOf(i + 26, f.size)))
         infoFrameHex = hex(f)
@@ -1388,6 +1542,13 @@ object RykenUsb {
         fwVersion = if (sw in 1..0xFE) fmtVer(sw) else ""
         // 交叉验证：PC 表 [21]=0xC8=200 → "V2.00"，与 bcdDevice 0x0200→"2.00" 及官方 RKX3V2.00 三者一致。
         // 若下一份日志里这两者长期不一致，说明 [21] 不是版本字段，应改回显示 "—"。
+        /* SE 专属 U1 固件占 V1.01–V1.19（除 V1.02）：描述符没写 SE、SN 又是 BCD 时，
+           这是唯一还能把 SE 认出来的稳定线索；已在 tryExtractSn 定成 SE 的不动。
+           注意：不再扩大版本段，仅保留已确认范围。 */
+        if ((modelName.isEmpty() || modelName == "RKX3") && ModelRules.isSeFirmwareSegment(fwVersion)) {
+            modelName = "RKX3SE"
+            addSysEvent("型号识别: 固件 $fwVersion 落在 SE 专属段 → RK-X3 SE")
+        }
         val agree = fwVersion.removePrefix("V") == bcdDevice
         addSysEvent("信息帧: conn=$conn HW=$hw SW=$sw → ${if (fwVersion.isEmpty()) "(无效,不显示)" else fwVersion}" +
             " | bcdDevice=$bcdDevice 交叉验证=${if (agree) "一致" else "不一致⚠"} | tail=$infoTail")
@@ -1403,12 +1564,39 @@ object RykenUsb {
     /** 异步投递一包 64 字节命令，实际发送由读线程负责 */
     fun sendReport(bytes: ByteArray): Boolean {        if (conn == null) { lastSendInfo = "no-conn"; return false }
         synchronized(outLock) {
-            while (pendingOut.size >= 8) pendingOut.pollFirst()
+            /* 心跳去重：队列里已有一包未发的心跳就不重复塞，保证 START / ready 握手命令不被 1Hz 心跳积压挤掉 */
+            if (isKeepalive(bytes)) {
+                for (p in pendingOut) { if (isKeepalive(p)) return true }
+            }
+            while (pendingOut.size >= 8) {
+                // 优先丢弃最老的心跳，其次才丢最老命令
+                val it = pendingOut.iterator()
+                var dropped = false
+                while (it.hasNext()) {
+                    if (isKeepalive(it.next())) { it.remove(); dropped = true; break }
+                }
+                if (!dropped) pendingOut.pollFirst()
+            }
             pendingOut.addLast(bytes)
         }
         lastSendInfo = "queued"
         return true
     }
+
+    /** 帧类型字节（[i+2]）：0x20=测量、0x00=信息。总长 [i+1] 随固件变（27/33/34B），不能当类型用 */
+    private fun frameKind(b: ByteArray): Int {
+        val i = syncIndex(b)
+        if (i < 0 || i + 2 >= b.size) return -1
+        return b[i + 2].toInt() and 0xFF
+    }
+
+    /** 测量帧：旧固件 55 1B 20、新固件 55 21/22 20 —— 统一按类型字节 0x20 判，兼容全部旧固件 */
+    private fun isMeasFrame(b: ByteArray): Boolean = frameKind(b) == KIND_MEAS
+    private fun isKeepalive(c: ByteArray): Boolean =
+        c.size >= 3 && (c[0].toInt() and 0xFF) == 0xAA && (c[1].toInt() and 0xFF) == 0x06 && (c[2].toInt() and 0xFF) == 0x06
+
+    /** 信息帧：55 1A 00（长度 0x1A、类型 0x00） */
+    private fun isInfoFrame(b: ByteArray): Boolean = frameKind(b) == KIND_INFO
 
     /** 定位同步头 0x55（PC 抓包帧在 1，Android 帧在 0），找不到返回 -1 */
     private fun syncIndex(b: ByteArray): Int {
@@ -1417,11 +1605,43 @@ object RykenUsb {
         return -1
     }
 
+    /** 型号识别（与蓝牙同一套温度判据）：温度 10000（无传感器哨兵）→ X3；
+     *  真实摄氏度 → X3 Pro。连拍 3 帧才定性，避免首帧未刷新误判。
+     *  X3 SE 由信息帧 SN 非 BCD 在 tryExtractSn() 里定性（SE 的 SN 是 HEX）。 */
+    private fun sniffModel(b: ByteArray) {
+        if (modelName.isNotEmpty()) return
+        val i = syncIndex(b)
+        if (i < 0 || i + 21 > b.size) return
+        val t = ((b[i + 19].toInt() and 0xFF) shl 8) or (b[i + 20].toInt() and 0xFF)
+        lastTemp = t
+        if (t in 1..9999) {
+            tempSamples++
+            if (tempSamples >= 3) {
+                modelName = "RKX3Pro"
+                addSysEvent("型号识别: temp=$t → RK-X3 Pro（$tempSamples 帧样本）")
+            }
+            return
+        }
+        if (t == 10000) {
+            modelName = "RKX3"
+            addSysEvent("型号识别: temp=10000（无传感器哨兵）→ RK-X3")
+            return
+        }
+        /* temp=0 是「刚上电还没采到」，Pro 也可能持续一段时间；
+           必须连续 200 帧且跨 ≥5 秒才当成「固件用 0 表示无传感器」的 X3。 */
+        if (zeroSamples == 0) zeroSinceMs = System.currentTimeMillis()
+        zeroSamples++
+        if (zeroSamples >= 200 && System.currentTimeMillis() - zeroSinceMs >= 5000) {
+            modelName = "RKX3"
+            addSysEvent("型号识别: 连续 200 帧 temp=0（≥5s）→ 无传感器 → RK-X3")
+        }
+    }
+
     /** 测量帧 → "  → 5.12345V 1.23456A 6.32345W"（写诊断用） */
     private fun frameVI(b: ByteArray): String {
         val i = syncIndex(b)
         if (i < 0 || i + 11 > b.size) return ""
-        if ((b[i + 1].toInt() and 0xFF) != 0x1B) return ""
+        if (!isMeasFrame(b)) return ""
         val v = ByteBuffer.wrap(b, i + 3, 4).order(ByteOrder.BIG_ENDIAN).getFloat()
         val a = ByteBuffer.wrap(b, i + 7, 4).order(ByteOrder.BIG_ENDIAN).getFloat()
         return String.format(Locale.US, "  → %.5fV %.5fA %.5fW", v, a, v * a)
@@ -1429,7 +1649,7 @@ object RykenUsb {
 
     /** 从帧里尝试提取产品 SN：
      *  X3 系：BCD 压缩（每字节两位十进制，如 12 34 56 78 → 12345678）
-     *  X3 SE：HEX 格式（固件字符串 SN: %08X，如 26 03 ea 50 → 2603EA50）
+     *  X3 SE：HEX 格式（固件字符串 SN: %08X，如 12 34 56 78 → 12345678）
      *  全 0 / 全 FF 视为无效 */
     @Volatile var snRaw: ByteArray = ByteArray(0)
         private set
@@ -1437,26 +1657,35 @@ object RykenUsb {
     private fun tryExtractSn(f: ByteArray) {
         val i = syncIndex(f)
         if (i < 0 || i + 20 > f.size) return
-        if ((f[i + 1].toInt() and 0xFF) != 0x1A) return
+        if (!isInfoFrame(f)) return
         // 信息帧全量留痕：handshakeDone 之后 maybeHandshake 不会再记录，这里补上
         infoRaw = f.copyOfRange(i, f.size)
         infoFrameHex = hex(f)
         if (f.size >= i + 26) infoTail = hex(f.copyOfRange(i + 20, i + 26))
         snRaw = f.copyOfRange(i + 16, i + 20)
+        /* 全 0 SN 是无效值（未写入/未初始化），不能当 BCD "00000000" 有效，也不参与 SE 判定 */
+        if (ModelRules.isAllZeroSn(f, i + 16)) { productSn = ""; return }
         val sb = StringBuilder()
-        var allBcd = true
-        for (k in i + 16..i + 19) {
-            val v = f[k].toInt() and 0xFF
-            val hi = v shr 4
-            val lo = v and 0x0F
-            if (hi > 9 || lo > 9) { allBcd = false; break }
-            sb.append(hi).append(lo)
+        val allBcd = ModelRules.isBcdSn(f, i + 16)
+        if (allBcd) {
+            for (k in i + 16..i + 19) {
+                val v = f[k].toInt() and 0xFF
+                sb.append(v shr 4).append(v and 0x0F)
+            }
+            if (sb.isNotEmpty()) { productSn = sb.toString(); return }
         }
-        if (allBcd && sb.isNotEmpty()) { productSn = sb.toString(); return }
         // BCD 失败 → 按 X3 SE 的 %08X 十六进制格式显示
         val hexSn = String.format(Locale.US, "%02X%02X%02X%02X",
             f[i + 16], f[i + 17], f[i + 18], f[i + 19])
-        if (hexSn != "00000000" && hexSn != "FFFFFFFF") productSn = hexSn
+        if (hexSn != "00000000" && hexSn != "FFFFFFFF") {
+            productSn = hexSn
+            /* SE 的 SN 是 %08X 十六进制（含 A-F），X3/Pro 是 BCD → 非 BCD 即 SE。
+               SE 优先级最高：即使温度判据先定性成 X3/Pro，也以 SN 格式为准。 */
+            if (modelName != "RKX3SE") {
+                modelName = "RKX3SE"
+                addSysEvent("型号识别: SN=$hexSn 非 BCD → RK-X3 SE")
+            }
+        }
     }
 
     private fun hex(b: ByteArray): String {

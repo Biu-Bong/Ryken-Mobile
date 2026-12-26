@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""只读列举设备 U 盘（F: RKX3 / E: RKX3IAP）的文件树，验证离线记录与开机图是否真的在那里。"""
+"""只读列举设备 U 盘的文件树；默认使用 Windows 示例盘符，可用命令行参数覆盖。"""
 import os
 import sys
 
-ROOTS = ['F:\\', 'E:\\']
+ROOTS = sys.argv[1:] or ['F:\\', 'E:\\']
 out = []
 for root in ROOTS:
     if not os.path.exists(root):

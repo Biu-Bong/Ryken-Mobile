@@ -6,9 +6,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# 本机默认路径只作兜底；已设的环境变量优先
-: "${JAVA_HOME:=D:/AndroidDev/jdk/jdk-17.0.20.1+1}"
-: "${ANDROID_HOME:=D:/AndroidDev/sdk}"
+# 使用环境变量；未设置时提示用户配置
+: "${JAVA_HOME:?请设置 JAVA_HOME 指向 JDK 17}"
+: "${ANDROID_HOME:?请设置 ANDROID_HOME 指向 Android SDK}"
 export JAVA_HOME ANDROID_HOME
 
 if [ ! -x "$JAVA_HOME/bin/javac" ] && [ ! -x "$JAVA_HOME/bin/javac.exe" ]; then
@@ -29,8 +29,6 @@ fi
 GRADLE=""
 if [ -n "${GRADLE_BIN:-}" ]; then
   GRADLE="$GRADLE_BIN"
-elif [ -x "D:/AndroidDev/gradle/gradle-8.11.1/bin/gradle" ]; then
-  GRADLE="D:/AndroidDev/gradle/gradle-8.11.1/bin/gradle"
 elif [ -x ./gradlew ]; then
   GRADLE=./gradlew
 fi

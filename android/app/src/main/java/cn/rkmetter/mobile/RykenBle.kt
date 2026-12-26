@@ -30,6 +30,7 @@ import java.io.OutputStream
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.FutureTask
 
 /**
  * ══════════════════════════════════════════════════════════════════════════
@@ -188,9 +189,77 @@ object RykenBle {
 
     // ── BLE 对象 ─────────────────────────────────────────────────
     private var gatt: BluetoothGatt? = null
+    private val connectionEpoch = BleConnectionEpoch<BluetoothGatt>()
+    private var connectTimeoutTask: Runnable? = null
+    private var discoverFallbackTask: Runnable? = null
+    private var servicesDiscovered = false
+
+    private fun <T> onBleThread(action: () -> T): T {
+        if (Looper.myLooper() == main.looper) return action()
+        val task = FutureTask<T> { action() }
+        check(main.post(task)) { "BLE Handler stopped" }
+        return task.get()
+    }
+
+    private fun cancelConnectionTasks() {
+        connectTimeoutTask?.let { main.removeCallbacks(it) }
+        discoverFallbackTask?.let { main.removeCallbacks(it) }
+        connectTimeoutTask = null
+        discoverFallbackTask = null
+    }
+
+    private fun retireGatt() {
+        cancelConnectionTasks()
+        connectionEpoch.invalidate()
+        gattScheduler.clear()
+        subscriptionChangeId++
+        subscriptionsPending = 0
+        subscriptionsEnabled = false
+        connected = false
+        connecting = false
+        writeChar = null
+        notifyUuid = null
+        discovering = false
+        servicesDiscovered = false
+        synchronized(buf) { buf.reset() }
+        channelReady = false
+        running = false
+        hbThread?.interrupt()
+        try { gatt?.close() } catch (_: Throwable) {}
+        gatt = null
+    }
     private var writeChar: BluetoothGattCharacteristic? = null
     private var writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-    private val cccdQueue = ArrayDeque<BluetoothGattDescriptor>()
+    private var subscriptionsEnabled = false
+    private var subscriptionsPending = 0
+    private var subscriptionChangeId = 0L
+    private val gattScheduler = BleGattScheduler(
+        submit = ::submitGattOperation,
+        schedule = { delay, action ->
+            val task = Runnable { action() }
+            main.postDelayed(task, delay)
+            val cancel: () -> Unit = { main.removeCallbacks(task) }
+            cancel
+        },
+        onFatal = { operation, reason ->
+            lastError = "BLE 操作失败 id=${operation.id}: $reason"
+            lastSendInfo = "ble-failed:${operation.id}"
+            retireGatt()
+            handshakeDone = false
+            handshakeOk = false
+            val retryEpoch = connectionEpoch.current
+            val addr = deviceAddr
+            main.postDelayed({
+                if (retryEpoch == connectionEpoch.current && wantStream) connect(addr, "ble")
+            }, 1200)
+        },
+        onAccepted = { operation ->
+            lastSendInfo = "ble-accepted:${operation.id}:${operation.request.value.size} mtu=$mtu"
+        },
+        onCompleted = { operation ->
+            lastSendInfo = "ble-complete:${operation.id}:${operation.request.value.size}"
+        }
+    )
 
     /* ── CCCD 模式自动切换（对齐官方）──────────────────────────────
        1 = NOTIFY，2 = INDICATE。3 秒收不到任何字节就换一种模式重写 CCCD，
@@ -204,6 +273,7 @@ object RykenBle {
     private var socket: BluetoothSocket? = null
     private var sppIn: InputStream? = null
     private var sppOut: OutputStream? = null
+    private val sppWriteLock = Any()
     private var sppThread: Thread? = null
 
     // ── 扫描缓存（addr → 描述）───────────────────────────────────
@@ -477,6 +547,7 @@ object RykenBle {
     @SuppressLint("MissingPermission")
     @JavascriptInterface
     fun connect(addr: String, type: String): Boolean {
+        if (Looper.myLooper() != main.looper) return onBleThread { connect(addr, type) }
         if (!hasPerms()) { lastError = "缺少蓝牙权限"; return false }
         if (!adapterOk()) return false
         if (connected) return true
@@ -563,6 +634,7 @@ object RykenBle {
     @SuppressLint("MissingPermission")
     @JavascriptInterface
     fun autoConnect(): Boolean {
+        if (Looper.myLooper() != main.looper) return onBleThread { autoConnect() }
         if (!hasPerms()) {
             lastError = "缺少蓝牙权限"
             try { permRequester?.invoke() } catch (_: Throwable) {}
@@ -600,27 +672,34 @@ object RykenBle {
         connecting = true
         linkType = "ble"
         lastError = ""
-        try { gatt?.close() } catch (_: Throwable) {}
-        gatt = null
-        channelReady = false
+        retireGatt()
+        val epoch = connectionEpoch.current
+        connecting = true
         val ctx = appCtx
         if (ctx == null) { connecting = false; lastError = "蓝牙未初始化"; return false }
         val g = try {
-            dev.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+            dev.connectGatt(ctx, false, newGattCallback(epoch), BluetoothDevice.TRANSPORT_LE)
         } catch (e: Throwable) {
             connecting = false
             lastError = "connectGatt 异常: ${e.message}"
             return false
         }
+        if (g == null || !connectionEpoch.bind(epoch, g)) {
+            connecting = false
+            lastError = "connectGatt 未返回有效实例"
+            return false
+        }
         gatt = g
-        // 8 秒没连上就放弃，避免 connecting 永远挂着（前端每 2.5s 会重试）
-        main.postDelayed({
-            if (connecting && !connected) {
+        gattScheduler.reset(epoch)
+        val timeout = Runnable {
+            if (connectionEpoch.matches(epoch, g) && connecting && !connected) {
                 connecting = false
                 lastError = lastError.ifEmpty { "连接超时" }
-                try { gatt?.close() } catch (_: Throwable) {}
+                retireGatt()
             }
-        }, 8000)
+        }
+        connectTimeoutTask = timeout
+        main.postDelayed(timeout, 8000)
         return true
     }
 
@@ -677,10 +756,13 @@ object RykenBle {
     }
 
     // ── BLE 回调 ─────────────────────────────────────────────────
-    private val gattCb = object : BluetoothGattCallback() {
+    private fun newGattCallback(epoch: Long) = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
+            main.post {
+                if (!connectionEpoch.matches(epoch, g)) return@post
+            if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                cancelConnectionTasks()
                 connected = true
                 connecting = false
                 lastError = ""
@@ -704,8 +786,8 @@ object RykenBle {
                        直接短路，新型号永远识别不出来，X3 会被当成 X3 Pro 显示；
                      · productSn / fwVersion / mcuId / hwVer 全是上一台的值。 */
                 mtu = 23
-            lastPriority = -1
-            lastPriorityAt = 0L                 // 待协商值，onMtuChanged 成功后才覆盖
+                lastPriority = -1
+                lastPriorityAt = 0L                 // 待协商值，onMtuChanged 成功后才覆盖
                 productSn = ""
                 fwVersion = ""
                 mcuId = ""
@@ -728,8 +810,12 @@ object RykenBle {
                 try { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Throwable) {}
                 try { g.requestMtu(247) } catch (_: Throwable) {}
                 // 有些模块不回 onMtuChanged，1.2 秒后无论如何都去发现服务
-                main.postDelayed({ startDiscover(g) }, 1200)
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                val fallback = Runnable {
+                    if (connectionEpoch.matches(epoch, g)) startDiscover(g)
+                }
+                discoverFallbackTask = fallback
+                main.postDelayed(fallback, 1200)
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 connected = false
                 channelReady = false
                 connecting = false
@@ -738,25 +824,35 @@ object RykenBle {
                 discovering = false
                 handshakeDone = false
                 handshakeOk = false
-                cccdQueue.clear()
                 lastError = "BLE 断开 status=$status"
-                try { g.close() } catch (_: Throwable) {}
+                retireGatt()
+            }
+        
             }
         }
 
         override fun onMtuChanged(g: BluetoothGatt, m: Int, status: Int) {
+            main.post {
+                if (!connectionEpoch.matches(epoch, g)) return@post
             if (status == BluetoothGatt.GATT_SUCCESS) mtu = m
             startDiscover(g)
+        
+            }
         }
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            main.post {
+                if (!connectionEpoch.matches(epoch, g)) return@post
             discovering = false
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 lastError = "服务发现失败 $status"
-                return
+                return@post
             }
-            val svcs = try { g.services } catch (_: Throwable) { null } ?: return
+            servicesDiscovered = true
+            discoverFallbackTask?.let { main.removeCallbacks(it) }
+            discoverFallbackTask = null
+            val svcs = try { g.services } catch (_: Throwable) { null } ?: return@post
             var subscribed = 0
             var notifySvcUuid: UUID? = null
             val pending = mutableListOf<BluetoothGattDescriptor>()
@@ -797,7 +893,8 @@ object RykenBle {
                 val canNotify = (p and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
                 val canInd = (p and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
                 if (!canNotify && !canInd) continue
-                try { g.setCharacteristicNotification(c, true) } catch (_: Throwable) {}
+                val localEnabled = try { g.setCharacteristicNotification(c, true) } catch (_: Throwable) { false }
+                if (!localEnabled) continue
                 val d = c.getDescriptor(CCCD_UUID)
                 if (d != null) {
                     /* notifyMode：1=NOTIFY，2=INDICATE。官方 3 秒没收到字节就换模式重写一次，
@@ -844,28 +941,31 @@ object RykenBle {
             writeChar = wc
             writeType = wt
             notifyUuid = notifyChar?.uuid
-            cccdQueue.clear()
-            cccdQueue.addAll(pending)
-            dumpNextCccd()
-            channelReady = wc != null && subscribed > 0
             lastNotifyCountAt = System.currentTimeMillis()
-            if (!channelReady) {
+            if (wc == null || subscribed == 0 || pending.isEmpty()) {
                 lastError = "没找到可用的通知/写特征（notify=$subscribed write=${wc != null}）"
-            } else if (wantStream && !running) {
-                // 等 CCCD 那串写完再开流，否则首包命令会被栈以 busy 丢掉
-                main.postDelayed({ if (channelReady && wantStream && !running) startStream() }, 500)
+            } else {
+                queueSubscriptions(pending, true)
             }
             Log.i(TAG, "服务发现完成：pinned=$pinned notify=$subscribed write=${wc?.uuid} mtu=$mtu")
+        
+            }
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
-            dumpNextCccd()
+            main.post {
+                if (!connectionEpoch.matches(epoch, g)) return@post
+            gattScheduler.complete(epoch, d, true, status == BluetoothGatt.GATT_SUCCESS)
+        
+            }
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
             @Suppress("DEPRECATION")
-            val v = c.value ?: return
-            onChunk(v, v.size)
+            val value = c.value?.copyOf() ?: return
+            main.post {
+                if (connectionEpoch.matches(epoch, g)) onChunk(value, value.size)
+            }
         }
 
         override fun onCharacteristicChanged(
@@ -873,19 +973,25 @@ object RykenBle {
             c: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            onChunk(value, value.size)
+            val snapshot = value.copyOf()
+            main.post {
+                if (connectionEpoch.matches(epoch, g)) onChunk(snapshot, snapshot.size)
+            }
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
-            writeBusy = false
-            drainWriteQueue()
+            main.post {
+                if (!connectionEpoch.matches(epoch, g)) return@post
+            gattScheduler.complete(epoch, c, false, status == BluetoothGatt.GATT_SUCCESS)
+        
+            }
         }
     }
 
     /** 服务发现去重：onMtuChanged 与 1.2s 兜底都会触发，重复调用会让协议栈直接 busy */
     @SuppressLint("MissingPermission")
     private fun startDiscover(g: BluetoothGatt) {
-        if (discovering || !connected) return
+        if (g !== gatt || discovering || servicesDiscovered || !connected) return
         discovering = true
         try {
             if (!g.discoverServices()) discovering = false
@@ -894,15 +1000,65 @@ object RykenBle {
         }
     }
 
-    private fun dumpNextCccd() {
-        val g = gatt ?: return
-        val d = cccdQueue.pollFirst() ?: return
-        try {
-            g.writeDescriptor(d)
-        } catch (e: Throwable) {
-            Log.w(TAG, "CCCD 写入失败: ${e.message}")
-            dumpNextCccd()
+    private fun queueSubscriptions(descriptors: List<BluetoothGattDescriptor>, enable: Boolean): Boolean {
+        val epoch = connectionEpoch.current
+        val change = ++subscriptionChangeId
+        subscriptionsPending = descriptors.size
+        subscriptionsEnabled = false
+        channelReady = false
+        running = false
+        hbThread?.interrupt()
+        val requests = descriptors.map { descriptor ->
+            @Suppress("DEPRECATION")
+            val value = descriptor.value?.copyOf() ?: ByteArray(0)
+            BleGattScheduler.Request(descriptor, BleGattScheduler.Kind.DESCRIPTOR, value) {
+                if (change == subscriptionChangeId && epoch == connectionEpoch.current) {
+                    subscriptionsPending--
+                    if (subscriptionsPending == 0) {
+                        subscriptionsEnabled = enable
+                        channelReady = enable && connected && writeChar != null
+                        if (channelReady && wantStream) startStream()
+                    }
+                }
+            }
         }
+        val admitted = gattScheduler.enqueueBatch(epoch, requests)
+        if (!admitted) {
+            subscriptionsPending = 0
+            lastError = "CCCD 队列拒绝整批订阅操作"
+        }
+        return admitted
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun submitGattOperation(operation: BleGattScheduler.Operation): BleGattScheduler.Acceptance {
+        val g = gatt ?: return BleGattScheduler.Acceptance.UNCERTAIN
+        if (!connectionEpoch.matches(operation.epoch, g)) return BleGattScheduler.Acceptance.UNCERTAIN
+        val request = operation.request
+        val accepted = if (request.kind == BleGattScheduler.Kind.DESCRIPTOR) {
+            val descriptor = request.target as BluetoothGattDescriptor
+            if (Build.VERSION.SDK_INT >= 33) {
+                g.writeDescriptor(descriptor, request.value) == BluetoothGatt.GATT_SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                run { descriptor.value = request.value; g.writeDescriptor(descriptor) }
+            }
+        } else {
+            val characteristic = request.target as BluetoothGattCharacteristic
+            val type = if (request.kind == BleGattScheduler.Kind.WRITE_NO_RESPONSE)
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            if (Build.VERSION.SDK_INT >= 33) {
+                g.writeCharacteristic(characteristic, request.value, type) == BluetoothGatt.GATT_SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                run {
+                    characteristic.writeType = type
+                    characteristic.value = request.value
+                    g.writeCharacteristic(characteristic)
+                }
+            }
+        }
+        return if (accepted) BleGattScheduler.Acceptance.ACCEPTED else BleGattScheduler.Acceptance.REJECTED
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -914,38 +1070,35 @@ object RykenBle {
     private fun startWatchdog() {
         if (dogThread?.isAlive == true) return
         dogThread = Thread {
-            while (true) {
-                try {
-                    Thread.sleep(1000)
-                } catch (_: InterruptedException) { break }
-                if (!wantStream) continue
-                val now = System.currentTimeMillis()
-
-                /* 1) 已订阅但 3 秒一个字节都没收到 → 换 NOTIFY/INDICATE 再写一次 CCCD。
-                      只换一次，避免来回抖。 */
-                if (channelReady && !modeSwitched && connected &&
-                    now - lastNotifyCountAt > 3000 && bytesIn == 0L
-                ) {
-                    modeSwitched = true
-                    notifyMode = if (notifyMode == 1) 2 else 1
-                    Log.i(TAG, "3s 静默，切换 CCCD 模式为 $notifyMode 重写")
-                    rewriteCccd()
-                }
-
-                /* 2) 连着但 30 秒没握手成功 / 握手成功后 30 秒没测量帧 → 断开重连 */
-                if (connected && now - lastReconnectAt > 30000) {
-                    val stuck = (!handshakeDone && now - connectStartedAt > 30000) ||
-                        (handshakeDone && lastMeasAt > 0 && now - lastMeasAt > 30000)
-                    if (stuck) {
-                        lastReconnectAt = now
-                        lastError = if (handshakeDone) "30s 无测量帧，自动重连" else "30s 未握手，自动重连"
-                        Log.i(TAG, lastError)
-                        val addr = deviceAddr
-                        try { gatt?.close() } catch (_: Throwable) {}
-                        gatt = null; connected = false; channelReady = false
-                        running = false; handshakeDone = false; handshakeOk = false
-                        modeSwitched = false; notifyMode = 1; bytesIn = 0
-                        main.postDelayed({ if (wantStream) connect(addr, "ble") }, 1200)
+            while (!Thread.currentThread().isInterrupted) {
+                try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
+                val expected = connectionEpoch.current
+                main.post {
+                    if (expected != connectionEpoch.current || !wantStream || linkType != "ble") return@post
+                    val now = System.currentTimeMillis()
+                    if (channelReady && !modeSwitched && connected &&
+                        now - lastNotifyCountAt > 3000 && bytesIn == 0L) {
+                        modeSwitched = true
+                        notifyMode = if (notifyMode == 1) 2 else 1
+                        Log.i(TAG, "3s 静默，切换 CCCD 模式为 $notifyMode 重写")
+                        rewriteCccd()
+                    }
+                    if (connected && now - lastReconnectAt > 30000) {
+                        val stuck = (!handshakeDone && now - connectStartedAt > 30000) ||
+                            (handshakeDone && lastMeasAt > 0 && now - lastMeasAt > 30000)
+                        if (stuck) {
+                            lastReconnectAt = now
+                            lastError = if (handshakeDone) "30s 无测量帧，自动重连" else "30s 未握手，自动重连"
+                            Log.i(TAG, lastError)
+                            val addr = deviceAddr
+                            retireGatt()
+                            handshakeDone = false; handshakeOk = false
+                            modeSwitched = false; notifyMode = 1; bytesIn = 0
+                            val reconnectEpoch = connectionEpoch.current
+                            main.postDelayed({
+                                if (reconnectEpoch == connectionEpoch.current && wantStream) connect(addr, "ble")
+                            }, 1200)
+                        }
                     }
                 }
             }
@@ -956,6 +1109,11 @@ object RykenBle {
     /** 按当前 notifyMode 重写一次 CCCD（3 秒静默时用；只针对已绑定的通知特征） */
     @SuppressLint("MissingPermission")
     private fun rewriteCccd() {
+        val expected = connectionEpoch.current
+        if (Looper.myLooper() != main.looper) {
+            main.post { if (expected == connectionEpoch.current) rewriteCccd() }
+            return
+        }
         val g = gatt ?: return
         val u = notifyUuid ?: return
         try {
@@ -972,9 +1130,7 @@ object RykenBle {
             else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             @Suppress("DEPRECATION")
             d.value = v
-            cccdQueue.clear()
-            cccdQueue.add(d)
-            dumpNextCccd()
+            queueSubscriptions(listOf(d), true)
         } catch (e: Throwable) {
             Log.w(TAG, "CCCD 重写失败: ${e.message}")
         }
@@ -983,14 +1139,14 @@ object RykenBle {
     @SuppressLint("MissingPermission")
     @JavascriptInterface
     fun disconnect(): Boolean {
+        if (Looper.myLooper() != main.looper) return onBleThread { disconnect() }
         wantStream = false
         running = false
         channelReady = false
         connected = false
         connecting = false
         try { gatt?.disconnect() } catch (_: Throwable) {}
-        try { gatt?.close() } catch (_: Throwable) {}
-        gatt = null
+        retireGatt()
         try { socket?.close() } catch (_: Throwable) {}
         socket = null
         sppIn = null
@@ -1006,6 +1162,7 @@ object RykenBle {
     @SuppressLint("MissingPermission")
     @JavascriptInterface
     fun forget() {
+        if (Looper.myLooper() != main.looper) { onBleThread { forget() }; return }
         /* ★ 先取消 autoConnect 排的 6 秒任务，否则清完它还会跑一次 connect */
         autoConnTask?.let { main.removeCallbacks(it) }
         autoConnTask = null
@@ -1036,74 +1193,60 @@ object RykenBle {
     // ══════════════════════════════════════════════════════════════
     //  发送（BLE 分片按 MTU；SPP 整包）
     // ══════════════════════════════════════════════════════════════
-    private val outQ = ArrayDeque<ByteArray>()
-    @Volatile private var writeBusy = false
-
-    @Synchronized
-    private fun enqueue(b: ByteArray) {
-        while (outQ.size >= 32) outQ.pollFirst()
-        outQ.addLast(b)
-        drainWriteQueue()
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun drainWriteQueue() {
-        if (writeBusy) return
-        val b = outQ.pollFirst() ?: return
-        when (linkType) {
-            "spp" -> {
-                try {
-                    sppOut?.write(b)
-                    sppOut?.flush()
-                    lastSendInfo = "spp-sent:${b.size}"
-                } catch (e: Throwable) {
-                    lastError = "SPP 写失败: ${e.message}"
+    /** true means the whole command was admitted, not a peripheral acknowledgement. */
+    private fun sendRaw(payload: ByteArray, expected: Long = connectionEpoch.current): Boolean {
+        // SPP callers are the JavaScript bridge, reader and existing heartbeat thread,
+        // never the BLE Handler. Snapshot before taking the lock so an old waiter
+        // cannot write a replacement connection's OutputStream.
+        if (linkType == "spp") {
+            val output = sppOut
+            return synchronized(sppWriteLock) {
+                fun stillCurrent() = expected == connectionEpoch.current && linkType == "spp" &&
+                    channelReady && output === sppOut
+                if (!stillCurrent()) return@synchronized false
+                if (output == null) {
+                    lastError = "SPP 写通道未就绪"
+                    return@synchronized false
                 }
-                drainWriteQueue()
-            }
-            "ble" -> {
-                val g = gatt
-                val c = writeChar
-                if (g == null || c == null) { lastError = "写特征未就绪"; return }
                 try {
-                    writeBusy = true
-                    if (Build.VERSION.SDK_INT >= 33) {
-                        g.writeCharacteristic(c, b, writeType)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        run {
-                            c.writeType = writeType
-                            c.value = b
-                            g.writeCharacteristic(c)
-                        }
+                    for (packet in bleTransportPackets(payload, mtu, false)) output.write(packet)
+                    output.flush()
+                    if (!stillCurrent()) false else {
+                        lastSendInfo = "spp-sent:${payload.size}"
+                        true
                     }
-                    lastSendInfo = "ble-sent:${b.size} mtu=$mtu"
                 } catch (e: Throwable) {
-                    writeBusy = false
-                    lastError = "BLE 写失败: ${e.message}"
+                    if (stillCurrent()) lastError = "SPP 写失败: ${e.message}"
+                    false
                 }
-                // 没有回调的模块（NO_RESPONSE 也可能不回）5ms 后自己解锁
-                main.postDelayed({
-                    if (writeBusy) {
-                        writeBusy = false
-                        drainWriteQueue()
-                    }
-                }, 5)
             }
-            else -> lastError = "没有链路"
         }
-    }
-
-    /** 把一整条命令塞进链路：BLE 按 (mtu-3) 分片，SPP 一次发完 */
-    private fun sendRaw(payload: ByteArray) {
-        if (!channelReady) { lastSendInfo = "no-link"; return }
-        if (linkType == "spp") { enqueue(payload); return }
-        val chunk = (mtu - 3).coerceAtLeast(20)
-        var off = 0
-        while (off < payload.size) {
-            val n = minOf(chunk, payload.size - off)
-            enqueue(payload.copyOfRange(off, off + n))
-            off += n
+        return onBleThread {
+            if (expected != connectionEpoch.current || !channelReady) {
+                lastSendInfo = "no-link"
+                false
+            } else if (linkType == "ble") {
+                val characteristic = writeChar
+                if (characteristic == null) {
+                    lastError = "写特征未就绪"
+                    false
+                } else {
+                    val kind = if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                        BleGattScheduler.Kind.WRITE_NO_RESPONSE else BleGattScheduler.Kind.WRITE_WITH_RESPONSE
+                    val requests = bleTransportPackets(payload, mtu, true).map {
+                        BleGattScheduler.Request(characteristic, kind, it)
+                    }
+                    val admitted = gattScheduler.enqueueBatch(expected, requests)
+                    if (!admitted) {
+                        lastError = "BLE 发送队列已满或链路失效，整条命令未入队"
+                        lastSendInfo = "ble-rejected:${payload.size}"
+                    }
+                    admitted
+                }
+            } else {
+                lastError = "没有链路"
+                false
+            }
         }
     }
 
@@ -1120,12 +1263,12 @@ object RykenBle {
             if (i >= REPORT_LEN) break
             b[i] = (parts[i].toIntOrNull(16) ?: 0).toByte()
         }
-        sendRaw(b)
-        return true
+        return sendRaw(b)
     }
 
     @JavascriptInterface
     fun protoListen(on: Boolean, type: Int): Boolean {
+        if (linkType != "spp" && Looper.myLooper() != main.looper) return onBleThread { protoListen(on, type) }
         protoOn = on
         protoType = type
         val b = when {
@@ -1134,8 +1277,7 @@ object RykenBle {
             on -> CMD_PROTO_PD_ON
             else -> CMD_PROTO_PD_OFF
         }
-        sendRaw(b.copyOf())
-        return true
+        return sendRaw(b.copyOf())
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -1296,11 +1438,19 @@ object RykenBle {
     }
 
     private fun trySn(f: ByteArray) {
-        if (f.size < 21) return
-        val sb = StringBuilder()
-        for (i in 16..19) sb.append(String.format(Locale.US, "%02X", f[i].toInt() and 0xFF))
-        val s = sb.toString()
-        if (s != "00000000" && s != "FFFFFFFF") productSn = s
+        val i = syncIndex(f)
+        if (i < 0 || f.size < i + 20) return
+        val sn = f.copyOfRange(i + 16, i + 20)
+        /* 全 0 SN 是无效值（未写入/未初始化），不能当 BCD "00000000" 有效，也不参与 SE 判定 */
+        if (ModelRules.isAllZeroSn(sn, 0)) { productSn = ""; return }
+        val s = String.format(Locale.US, "%02X%02X%02X%02X", sn[0], sn[1], sn[2], sn[3])
+        if (s != "FFFFFFFF") productSn = s
+        /* SE 的 SN 是 %08X 十六进制（含 A-F），X3/Pro 是 BCD → 非 BCD 即 SE。
+           与 USB 侧同一判据；SE 优先级最高（压过温度判据）。 */
+        if (s != "FFFFFFFF" && !ModelRules.isBcdSn(sn, 0) && modelName != "RKX3SE") {
+            modelName = "RKX3SE"
+            Log.i(TAG, "型号识别：SN=$s 非 BCD → RKX3SE")
+        }
     }
 
     /**
@@ -1334,6 +1484,13 @@ object RykenBle {
         mcuId = mcu.joinToString("") { String.format(Locale.US, "%02X", it.toInt() and 0xFF) }
         hwVer = hw
         fwVersion = if (sw in 1..0xFE) fmtVer(sw) else ""
+        /* SE 专属 U1 固件占 V1.01–V1.19（除 V1.02）：描述符/SN 没定性时按当前帧刚解析出的
+           版本号兜底。必须在 fwVersion 赋值之后，否则读的是上一帧/空值（1346 fallback 读旧值 bug）。
+           只保留已确认范围，不再扩大版本段。 */
+        if ((modelName.isEmpty() || modelName == "RKX3") && ModelRules.isSeFirmwareSegment(fwVersion)) {
+            modelName = "RKX3SE"
+            Log.i(TAG, "型号识别：固件 $fwVersion 落在 SE 专属段 → RKX3SE")
+        }
 
         if (status == 1) {
             occupied = true
@@ -1381,12 +1538,13 @@ object RykenBle {
             if (prev == hit) return
         }
 
+        val expected = connectionEpoch.current
+        if (!sendRaw(readyCmd(hit, little).copyOf(), expected) || expected != connectionEpoch.current) return
         occupied = false
         lastError = ""
         startParam = byteArrayOf((hit shr 8).toByte(), (hit and 0xFF).toByte())
         handshakeDone = true
         handshakeOk = true
-        sendRaw(readyCmd(hit, little).copyOf())
         lastStartAt = System.currentTimeMillis()
         lastMeasAt = lastStartAt
         if (protoOn) sendRaw(if (protoType == 1) CMD_PROTO_UFCS_ON.copyOf() else CMD_PROTO_PD_ON.copyOf())
@@ -1396,8 +1554,8 @@ object RykenBle {
 
     /**
      * 型号识别：官方 1.1.347 `app.js:7278` 的判据原样搬过来 ——
-     *   温度 10000（哨兵）→ RKX3；真实温度 → RKX3Pro。
-     * 帧结构：0x55 0x1B 0x20 …，温度在同步头 +19..+20（大端 u16）。
+     *   温度 10000（哨兵）→ RKX3；真实温度 → RKX3Pro；SN 非 BCD → RKX3SE。
+     * 帧结构：0x55 0x1B/0x21/0x22 0x20 …，温度在同步头 +19..+20（大端 u16）。
      * 连拍 3 帧才定性，避免首帧还没刷新时误判；定了就不再改。
      */
     private fun sniffTemp(f: ByteArray) {
@@ -1447,11 +1605,14 @@ object RykenBle {
     // ══════════════════════════════════════════════════════════════
     @JavascriptInterface
     fun startStream(): Boolean {
+        if (Looper.myLooper() != main.looper) return onBleThread { startStream() }
         /* ★ 前端只在 boot 时调一次 startStream，而服务发现/CCCD 订阅要 1~2 秒才完成。
            这里先记下「要开流」，等 channelReady 变真时自动补开，否则前端调完就再也
            不会来第二遍，界面会一直停在「已连接、无数据」。 */
         wantStream = true
         if (!channelReady) {
+            if (linkType == "ble" && connected && servicesDiscovered &&
+                !subscriptionsEnabled && subscriptionsPending == 0) rewriteCccd()
             lastError = if (connected) "等特征订阅完成" else "蓝牙还没连上"
             return true
         }
@@ -1461,36 +1622,48 @@ object RykenBle {
         frameCount = 0
         fpsWindowStart = System.currentTimeMillis()
         hbThread?.interrupt()
+        val streamEpoch = connectionEpoch.current
+        val sppStream = linkType == "spp"
+        val initialize = {
+            if (streamEpoch == connectionEpoch.current && running && channelReady) {
+                if (sendInfoCmd(streamEpoch)) lastStartAt = lastInfoAt
+                lastKeepAt = 0L
+            }
+        }
+        if (!sppStream) initialize()
         hbThread = Thread {
             try {
-                sendInfoCmd()                    // 带时间的 INFO，等设备回 0x1A
-                lastStartAt = System.currentTimeMillis()
-                lastInfoAt = lastStartAt
-                lastKeepAt = 0L
-                while (running && channelReady) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastKeepAt >= 1000) {
-                        sendRaw(CMD_KEEPALIVE.copyOf())
-                        lastKeepAt = now
-                    }
-                    /* 握手已完成但 2.5s 没测量帧：补发一次 ready（设备侧流窗口过期） */
-                    if (handshakeDone && now - lastMeasAt >= 2500 && now - lastStartAt >= 800) {
-                        startParam?.let { p ->
-                            val chk = ((p[0].toInt() and 0xFF) shl 8) or (p[1].toInt() and 0xFF)
-                            sendRaw(readyCmd(chk, false).copyOf())
-                            lastStartAt = now
+                if (sppStream) initialize()
+                while (!Thread.currentThread().isInterrupted) {
+                    val tick = {
+                        if (streamEpoch != connectionEpoch.current || !running || !channelReady) false
+                        else {
+                            val now = System.currentTimeMillis()
+                            if (now - lastKeepAt >= 1000) {
+                                sendRaw(CMD_KEEPALIVE.copyOf(), streamEpoch)
+                                lastKeepAt = now
+                            }
+                            if (handshakeDone && now - lastMeasAt >= 2500 && now - lastStartAt >= 800) {
+                                startParam?.let { p ->
+                                    val chk = ((p[0].toInt() and 0xFF) shl 8) or (p[1].toInt() and 0xFF)
+                                    if (sendRaw(readyCmd(chk, false).copyOf(), streamEpoch)) lastStartAt = now
+                                }
+                            }
+                            if (!handshakeDone && !occupied && now - lastInfoAt >= 700) {
+                                if (infoAttempts < 6) sendInfoCmd(streamEpoch)
+                            }
+                            true
                         }
                     }
-                    /* 还没握手成功：每 700ms 补一次 INFO，最多 6 次 */
-                    if (!handshakeDone && !occupied && now - lastInfoAt >= 700) {
-                        if (infoAttempts < 6) sendInfoCmd()
-                        lastInfoAt = now
-                    }
+                    val active = if (sppStream) tick() else onBleThread(tick)
+                    if (!active) break
                     Thread.sleep(100)
                 }
             } catch (_: InterruptedException) {
             } catch (e: Throwable) {
-                lastError = "握手线程异常: ${e.message}"
+                main.post {
+                    if (streamEpoch == connectionEpoch.current) lastError = "握手线程异常: ${e.message}"
+                }
             }
         }.apply { name = "ryken-ble-handshake"; isDaemon = true }
         hbThread?.start()
@@ -1499,14 +1672,18 @@ object RykenBle {
     }
 
     /** 发一次带当前时间的 INFO；记录 lastInfoTime / prevInfoTime 供回包校验 */
-    private fun sendInfoCmd() {
-        if (handshakeDone || occupied) return
-        infoAttempts++
+    private fun sendInfoCmd(): Boolean = sendInfoCmd(connectionEpoch.current)
+
+    private fun sendInfoCmd(expected: Long): Boolean {
+        if (handshakeDone || occupied || expected != connectionEpoch.current) return false
         val t = nowTime()
+        if (!sendRaw(infoCmd(t).copyOf(), expected) || expected != connectionEpoch.current) return false
+        infoAttempts++
         lastInfoTime?.let { prevInfoTime = it }
         lastInfoTime = t
-        sendRaw(infoCmd(t).copyOf())
-        lastSendInfo = "info#$infoAttempts ${hex(t)}"
+        lastInfoAt = System.currentTimeMillis()
+        lastSendInfo = "info-queued#$infoAttempts ${hex(t)}"
+        return true
     }
 
     /* ★ 2026-12-10（构建 187）重写：原来只有三行赋值，CCCD 从不写 0，
@@ -1516,6 +1693,7 @@ object RykenBle {
     @SuppressLint("MissingPermission")
     @JavascriptInterface
     fun stopStream(): Boolean {
+        if (Looper.myLooper() != main.looper) return onBleThread { stopStream() }
         wantStream = false
         running = false
         hbThread?.interrupt()
@@ -1538,9 +1716,7 @@ object RykenBle {
                         @Suppress("DEPRECATION")
                         d.value = BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
                         /* 走已有的串行写队列，别并发写描述符（会 GATT_BUSY / 133） */
-                        cccdQueue.clear()
-                        cccdQueue.add(d)
-                        dumpNextCccd()
+                        queueSubscriptions(listOf(d), false)
                     }
                 }
             }
@@ -1604,6 +1780,7 @@ object RykenBle {
 
     @SuppressLint("MissingPermission")
     private fun applyLinkMode(mode: String) {
+        if (Looper.myLooper() != main.looper) { onBleThread { applyLinkMode(mode) }; return }
         val m = if (mode == "auto") "auto" else mode
         linkMode = m
         if (m == "auto") return          // 兼容旧调用；新版前端不会传 auto 进来
@@ -1672,6 +1849,7 @@ object RykenBle {
                还没收到测量帧就先用广播名，不硬编型号。 */
             d.put("productName", when (modelName) {
                 "RKX3Pro" -> "RK-X3 Pro"
+                "RKX3SE" -> "RK-X3 SE"
                 "RKX3" -> "RK-X3"
                 else -> deviceName
             })
@@ -1823,7 +2001,7 @@ object RykenBle {
         o.put("addr", deviceAddr)
         o.put("error", lastError)
         o.put("writeChar", writeChar?.uuid?.toString() ?: "")
-        o.put("cccPending", cccdQueue.size)
+        o.put("cccPending", subscriptionsPending)
         return o.toString()
     }
 

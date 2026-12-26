@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-SN = os.environ.get('ADB_SERIAL', '192.168.1.100:5555')   # 用 ADB_SERIAL 覆盖成自己的设备
+SN = os.environ.get('ADB_SERIAL')   # 无线 adb 设备序列号（IP:端口），也可用 adb -s 指定
 
 
 def sh(cmd, timeout=25):

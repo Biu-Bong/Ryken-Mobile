@@ -8,7 +8,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Android%207.0%2B-3DDC84.svg)](#兼容设备)
-[![Version](https://img.shields.io/badge/version-1.1.2-22d38a.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.1.3-22d38a.svg)](CHANGELOG.md)
 [![No Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](#技术栈)
 
 **作者 [Biu-Bong](https://github.com/Biu-Bong)** · 以 MIT 协议开源
@@ -156,26 +156,7 @@ SCP / FCP / AFC / SVOOC 等协议检测，配 16bit ADC 与 4MB Flash 离线存�
 「自动」档按当前记录速率反推：在**承载 ≥ 需求 × 1.05** 的前提下选最省电的一档，
 所以自动档永远不丢数据；手动选低档才会看到丢帧率变红。
 
-<table>
-  <tr>
-    <td align="center" valign="top" width="50%">
-      <img src="docs/screenshots/12-ble-panel-dark.png" width="218" height="457" alt="蓝牙链路面板（深色）"><br>
-      <sub><b>深色</b> · 自动档 + 50 点/s 记录<br>链路帧率 142 fps / MTU 243 B</sub>
-    </td>
-    <td align="center" valign="top" width="50%">
-      <img src="docs/screenshots/13-ble-panel-light.png" width="218" height="457" alt="蓝牙链路面板（亮色）"><br>
-      <sub><b>亮色</b> · 同一屏的另一套配色<br>告警色在两种主题下都过 WCAG AA</sub>
-    </td>
-  </tr>
-</table>
-
-<img src="docs/screenshots/14-ble-card-dark.png" width="501" height="779" alt="链路卡特写（正常）">
-
-上图是「自动档 + 50 点/s 记录」：丢帧率 `0.000%` 中性色，档位提示不带告警。
-下图是「手动锁省电档 + 原生速率」：承载只有 50 帧/s，需求 167，**丢帧率 69.8% 变红，
-档位提示同时变黄** —— 这两处告警是同一条判据驱动的，不会出现「数字很吓人但界面没反应」。
-
-<img src="docs/screenshots/15-ble-card-power-save.png" width="501" height="779" alt="链路卡特写（省电档丢数据）">
+> 蓝牙链路面板截图待补（原图不是本应用界面，已从仓库移除）。
 
 趋势条（30 根柱子 × 2 秒 = 最近 60 秒）的纵轴按 95 分位定标而不是最大值，
 切档瞬间的单次毛刺不会把整条趋势压扁。停流时整块（标题 + 分隔 + 柱子）一起收起，
@@ -225,7 +206,7 @@ SCP / FCP / AFC / SVOOC 等协议检测，配 16bit ADC 与 4MB Flash 离线存�
 
 ### 方式一：直接安装 APK
 
-到 [Releases](../../releases) 页面下载最新的 `RK-Metter-1.1.2-210-debug.APK`（约 1.34 MB），
+到 [Releases](../../releases) 页面下载最新的 `RK-Metter-1.1.3-232-debug.APK`（约 1.39 MB），
 安装后插上功率表即可。首次插入会弹出 USB 权限请求，勾选「默认用于此设备」可免去每次确认。
 
 > 1.1.1 起包名改为 `cn.rkmetter.mobile`（旧版是 `cn.ryken.mobile`）。两者是**两个独立 App**，
@@ -238,7 +219,7 @@ SCP / FCP / AFC / SVOOC 等协议检测，配 16bit ADC 与 4MB Flash 离线存�
 所以构建时几乎不需要联网下载额外依赖。
 
 ```bash
-# 指向你自己的工具链（不设的话脚本里有作者机器的兜底路径）
+# 指向你自己的工具链
 export JAVA_HOME=/path/to/jdk-17
 export ANDROID_HOME=/path/to/android-sdk
 
@@ -252,17 +233,17 @@ android\build.bat
 产物路径：
 
 ```
-android/app/build/outputs/apk/debug/RK-Metter-1.1.2-<构建号>-debug.APK
+android/app/build/outputs/apk/debug/RK-Metter-1.1.3-<构建号>-debug.APK
 ```
 
-> 版本号分两段：`1.1.2` 是发行版本（`build.gradle.kts` 顶部的 `RELEASE_NAME`，人工维护），
+> 版本号分两段：`1.1.3` 是发行版本（`build.gradle.kts` 顶部的 `RELEASE_NAME`，人工维护），
 > `<构建号>` 是构建号（每构建一次 +1，存在 `android/build-number.txt`）。
-> 仓库里 `build-number.txt` 当前是 `210`（1.1.2 发布的那次），所以本地再构建会得到 `211`。
+> 仓库里 `build-number.txt` 当前是 `232`（本次发布），所以本地再构建会得到 `233`。
 > 构建号从 110 起算 —— 110 是接手的旧 `versionCode`，**不等于历史构建次数**（那时候没有记过账）。
 > 构建前 `build.sh` / `build.bat` / Gradle 任务会自动把根目录的 `index.html` 与 `assets/`
 > 同步进 `android/app/src/main/assets/www/`。**不要直接改 `www/` 里的文件**，改根目录的源文件。
 
-> 发到 Releases 的正式包由构建脚本改名为 `RK-Metter-1.1.2-210-release.APK`，
+> 发到 Releases 的正式包由构建脚本改名为 `RK-Metter-1.1.3-232-release.APK`，
 > APK 扩展名一律大写，包名 `cn.rkmetter.mobile`，签名密钥固定在项目私有目录、不随源码分发。
 
 ### 方式三：免编译试用（PC 桥接）

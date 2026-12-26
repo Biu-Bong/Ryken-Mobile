@@ -80,11 +80,12 @@ window.addEventListener('unhandledrejection', function (e) {
         <i>固件</i><b id="devVer">—</b>
       </button>
       <!-- 软件版本号：文本由 boot() 从 #appVer 同步，保持单一来源 -->
-      <span class="tb-i tb-ver" id="tbVer">v1.1.2</span>
+      <span class="tb-i tb-ver" id="tbVer">v1.1.3</span>
       <span class="tb-i ti ti-model"><i>型号</i><b id="devName">—</b></span>
       <span class="tb-i ti ti-sn"><i>SN</i><b id="devSn">—</b></span>
     </div>
     <button class="conn-pill" id="connPill" type="button">
+      <span class="conn-ico" id="connIco" aria-hidden="true"></span>
       <span class="dot" id="connDot"></span>
       <span id="connText">未连接</span>
     </button>
@@ -196,6 +197,7 @@ window.addEventListener('unhandledrejection', function (e) {
             <span class="num-edit"><button data-num="dur" data-d="-1">−</button><input id="fDur" type="text" value="10" inputmode="numeric" /><button data-num="dur" data-d="1">+</button><i>S</i></span>
           </span>
           <label class="sw"><input type="checkbox" id="fSysTime" checked /><i></i><span>使用系统时间</span></label>
+          <div class="trig-hint" id="autoStopHint" aria-live="polite"></div>
         </div>
 
         <div class="param-row r2">
@@ -412,8 +414,8 @@ window.addEventListener('unhandledrejection', function (e) {
                       <div class="set-row">
                         <span class="set-tx">
                           <b>版本与更新</b>
-                          <span class="ver-line"><i id="aboutVer">V1.1.2</i><span class="ver-tag" id="appNew"></span></span>
-                          <span id="appVer" hidden>v1.1.2</span>
+                          <span class="ver-line"><i id="aboutVer">V1.1.3</i><span class="ver-tag" id="appNew"></span></span>
+                          <span id="appVer" hidden>v1.1.3</span>
                         </span>
                         <button class="set-mini" type="button" id="btnAppUpdate">检查更新</button>
                       </div>

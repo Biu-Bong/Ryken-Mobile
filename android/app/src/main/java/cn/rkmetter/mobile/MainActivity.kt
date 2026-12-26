@@ -62,6 +62,10 @@ class MainActivity : Activity() {
         @Volatile var sysRight = 0
         /** 沉浸：网页设置里「隐藏状态栏」开关（横竖屏都藏；顶部下滑可临时唤出） */
         @Volatile var immersiveStatus = false
+        /** 最近一次非零挖孔高度（物理 px）：隐藏状态栏后部分 ROM 的 displayCutout 报 0，用它兜底 */
+        @Volatile var lastCutTopPx = 0
+        /** 本机是否存在挖孔/刘海/灵动岛（一旦检测到就保持 true） */
+        @Volatile var hasCutout = false
         /** 上一次 onResume 的时刻：估算「后台被冻结了多久」（进程内共享，重建也不清零） */
         @Volatile var lastResumeAt = 0L
     }
@@ -115,7 +119,19 @@ class MainActivity : Activity() {
                 // 顶部 = 状态栏与挖孔的并集；但「隐藏状态栏」开启时只算挖孔 ——
                 // 顶栏要贴紧屏幕上缘（用户 2026-10-10），不能被已隐藏的状态栏高度垫住
                 val stTop = insets.getInsets(WindowInsets.Type.statusBars()).top
-                val top = if (immersiveStatus) cut.top else maxOf(stTop, cut.top)
+                if (cut.top > 0) lastCutTopPx = cut.top
+                if (cut.top > 0 || cut.left > 0 || cut.right > 0 || cut.bottom > 0) hasCutout = true
+                // 隐藏状态栏：正常用挖孔高度；ROM 隐藏后把 cutout 报 0 时依次退回最近挖孔高度、
+                // 有挖孔机型的系统状态栏高度。无挖孔机型仍为 0，由 CSS 留 10px 贴边（保持原贴边效果）。
+                val immTop = when {
+                    cut.top > 0 -> cut.top
+                    // 横屏挖孔在左/右（cut.left/right>0）：顶部没有挖孔，不应再继承竖屏的 top 高度
+                    cut.left > 0 || cut.right > 0 -> 0
+                    lastCutTopPx > 0 -> lastCutTopPx
+                    hasCutout -> statusBarHeightPx()
+                    else -> 0
+                }
+                val top = if (immersiveStatus) immTop else maxOf(stTop, cut.top)
                 // 键盘弹出才原生垫底；键盘盖住导航条时网页侧 nav 记 0，避免双重空隙
                 val bottom = if (ime > 0) ime else 0
                 v.setPadding(0, 0, 0, bottom)
@@ -329,8 +345,8 @@ class MainActivity : Activity() {
                 RykenUsb.connect(this, d)
                 if (RykenUsb.isOpen) {
                     RykenUsb.startStream()
-                    Thread.sleep(1200)
-                    RykenUsb.probe()        // 顺便探一次，方便远程诊断
+                    /* 不再自动调 probe()：K20 内核日志实证 GET_REPORT(rqt=161 rq=1) 在 X3 SE 上
+                       触发 -110 超时，40ms 后设备 USB 断开重枚举。probe 只保留手动诊断入口。 */
                 }
             } catch (e: Exception) {
                 Log.w("Ryken", "autoConnect: $e")
@@ -488,7 +504,7 @@ class MainActivity : Activity() {
             }
             /* ★ 上次成功授权的卷 → EXTRA_INITIAL_URI 直接定位过去。
                ⚠ createOpenDocumentTreeIntent() 定位的是 storageVolumes 里**第一个** removable ——
-               多 U 盘时可能是另一块（一加实测：定位到 B8FB-9237，而功率表是 D366-1696），
+               多 U 盘时可能定位到另一块（一加实测：不是功率表的 IAP 卷），
                SAF 列表里两个卷显示得还不一样（K20 显示卷标 RKX3IAP，一加只显示序列号），
                用户根本不知道该换到哪个。用 JS 记住的 uuid 覆盖它，一次到位。 */
             if (!lastUuid.isNullOrEmpty()) {
@@ -588,8 +604,27 @@ class MainActivity : Activity() {
     /** 上次"半死自愈"的时刻（60 秒间隔，防止重连风暴） */
     @Volatile private var lastHalfDeadHeal = 0L
 
+    /** 系统状态栏高度（物理 px）：挖孔机型在 ROM 隐藏状态栏后 cutout 报 0 时的最后兜底 */
+    private fun statusBarHeightPx(): Int {
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        val res = if (id > 0) resources.getDimensionPixelSize(id) else 0
+        return if (res > 0) res else Math.round(24f * resources.displayMetrics.density)
+    }
+
     /** 网页设置 → 隐藏/恢复状态栏（RykenBridge.setImmersive 调用） */
     fun setImmersiveMode(hidden: Boolean) {
+        // 隐藏前先记一次当前挖孔高度：部分 ROM 一藏状态栏就把 displayCutout 报成 0，
+        // 首次回调还没来时也能拿到真实挖孔值，顶栏不会顶进挖孔/灵动岛。
+        if (hidden && Build.VERSION.SDK_INT >= 30) {
+            try {
+                val ins = window.decorView.rootWindowInsets
+                if (ins != null) {
+                    val c = ins.getInsets(WindowInsets.Type.displayCutout())
+                    if (c.top > 0) lastCutTopPx = c.top
+                    if (c.top > 0 || c.left > 0 || c.right > 0 || c.bottom > 0) hasCutout = true
+                }
+            } catch (_: Exception) {}
+        }
         immersiveStatus = hidden
         runOnUiThread { hideSystemBars() }
     }
@@ -619,6 +654,8 @@ class MainActivity : Activity() {
                 else it.show(WindowInsets.Type.statusBars())
                 it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             }
+            // 隐藏/显示状态栏后主动重发 insets，避免沿用旧 sysTop
+            try { window.decorView.requestApplyInsets() } catch (_: Exception) {}
         } else {
             @Suppress("DEPRECATION")
             if (navMode() != 0) {

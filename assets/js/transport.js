@@ -45,19 +45,23 @@ export class DataStore {
     this.length = 0;
     this.t0 = 0;
     this.listeners = new Set();
-    this.stats = null;
+    this._pushCount = 0;
+    this._generation = 0;
+    this._resetStats();
   }
   push(f) {
     const stride = this.n;
     const off = this.head * stride;
     let i = 0;
-    for (const k of Object.keys(FIELDS)) this.buf[off + i++] = f[k] ?? 0;
+    for (const k of FIELD_KEYS) this.buf[off + i++] = f[k] ?? 0;
+    this._dirtyStatBlocks.add(Math.floor(this.head / STAT_BLOCK_SIZE));
+    this._pushCount++;
     if (this.length === 0) this.t0 = f.t;
     this.head = (this.head + 1) % this.capacity;
     if (this.length < this.capacity) this.length++;
-    this.statsDirty = true;
+    this._statsDirty = true;
   }
-  clear() { this.head = 0; this.length = 0; this.statsDirty = true; }
+  clear() { this.head = 0; this.length = 0; this.t0 = 0; this._generation++; this._resetStats(); }
   /* 调整环形缓冲容量（设置页「曲线缓存」，2026-10-12）：重新分配并清空数据。
      每点 = Float64 × 12 字段 = 96B；100MB ≈ 109 万点。分配失败（内存不够）返回 false，
      调用方保留原容量并提示 —— 2GB 档在低配手机的 WebView 里可能直接 OOM。 */
@@ -68,7 +72,8 @@ export class DataStore {
       const buf = new Float64Array(cap * this.n);
       this.buf = buf; this.capacity = cap;
       this.head = 0; this.length = 0; this.t0 = 0;
-      this.stats = null; this.statsDirty = true;
+      this._generation++;
+      this._resetStats();
       return true;
     } catch (e) { return false; }
   }
@@ -84,37 +89,85 @@ export class DataStore {
     for (const k in FIELDS) o[k] = this.at(i, k);
     return o;
   }
+  /* 惰性导出视图：固定物理行定位，不复制大缓冲；尚未读到的行被覆盖时显式失败。 */
+  snapshot() {
+    const { buf, head, length: size, capacity, n, _pushCount: writes, _generation: generation } = this;
+    const start = (head - size + capacity) % capacity;
+    return Object.freeze({
+      size,
+      row: (i) => {
+        if (!Number.isInteger(i) || i < 0 || i >= size) throw new RangeError('记录快照索引越界');
+        if (this._generation !== generation || this.buf !== buf) throw new Error('记录已清空、调整容量或修改时间基准，请重新导出');
+        if (this._pushCount - writes > capacity - size + i) throw new Error('导出尚未读取的记录已被环形缓冲覆盖，请增大缓存后重试');
+        const off = ((start + i) % capacity) * n, row = {};
+        for (const key of FIELD_KEYS) row[key] = buf[off + FIELDS[key]];
+        return row;
+      },
+    });
+  }
   /* 按时间范围取（用于绘图，返回抽样后的索引数组） */
   timeRange() {
     if (!this.length) return [0, 0];
     return [this.at(0, 't'), this.at(this.length - 1, 't')];
   }
-  /* 统计 min/max/avg（每个字段） */
+  _resetStats() {
+    this.stats = null;
+    this._statsDirty = true;
+    this._statBlocks = [];
+    this._dirtyStatBlocks = new Set();
+  }
+  get statsDirty() { return this._statsDirty; }
+  set statsDirty(value) {
+    // 兼容 shiftStoreT 等直接写 buf 后显式置脏的调用；它们需要重建全部摘要。
+    if (value) { this._generation++; this._resetStats(); }
+    else this._statsDirty = false;
+  }
+  /* 精确统计：写入只标记物理小块；查询重算脏块并合并摘要，不逐帧全扫百万点。 */
   computeStats() {
-    if (!this.statsDirty && this.stats) return this.stats;   // 数据没变就直接用缓存（停止记录后每帧不再白烧重算）
+    if (!this._statsDirty && this.stats) return this.stats;
     if (!this.length) return null;
-    const keys = Object.keys(FIELDS);
-    const out = {};
-    for (const k of keys) { out[k] = { min: Infinity, max: -Infinity, sum: 0, first: null, last: null }; }
-    const stride = Math.max(1, Math.floor(this.length / 60000));   // 大样本下抽样
-    for (let i = 0; i < this.length; i += stride) {
-      for (const k of keys) {
-        const v = this.at(i, k), o = out[k];
-        if (v < o.min) o.min = v;
-        if (v > o.max) o.max = v;
-        o.sum += v;
-        if (o.first === null) o.first = v;
-        o.last = v;
+    const blockCount = Math.ceil(this.length / STAT_BLOCK_SIZE);
+    for (let block = 0; block < blockCount; block++) {
+      if (this._statBlocks[block] && !this._dirtyStatBlocks.has(block)) continue;
+      const summary = this._statBlocks[block] || new Float64Array(this.n * 3);
+      for (let field = 0; field < this.n; field++) {
+        summary[field * 3] = Infinity;
+        summary[field * 3 + 1] = -Infinity;
+        summary[field * 3 + 2] = 0;
       }
+      const end = Math.min((block + 1) * STAT_BLOCK_SIZE, this.length);
+      for (let row = block * STAT_BLOCK_SIZE; row < end; row++) {
+        const off = row * this.n;
+        for (let field = 0; field < this.n; field++) {
+          const value = this.buf[off + field], at = field * 3;
+          if (value < summary[at]) summary[at] = value;
+          if (value > summary[at + 1]) summary[at + 1] = value;
+          summary[at + 2] += value;
+        }
+      }
+      this._statBlocks[block] = summary;
     }
-    const cnt = Math.ceil(this.length / stride);
-    for (const k of keys) out[k].avg = out[k].sum / cnt;
-    this.stats = out; this.statsDirty = false;
+    this._dirtyStatBlocks.clear();
+    const out = {};
+    for (let field = 0; field < this.n; field++) {
+      const key = FIELD_KEYS[field], at = field * 3;
+      let min = Infinity, max = -Infinity, sum = 0;
+      for (let block = 0; block < blockCount; block++) {
+        const summary = this._statBlocks[block];
+        if (summary[at] < min) min = summary[at];
+        if (summary[at + 1] > max) max = summary[at + 1];
+        sum += summary[at + 2];
+      }
+      out[key] = { min, max, sum, first: this.at(0, key), last: this.at(this.length - 1, key), avg: sum / this.length };
+    }
+    this.stats = out; this._statsDirty = false;
     return out;
   }
 }
 
 const FIELDS = { t:0, vbus:1, ibus:2, pwr:3, cc1:4, cc2:5, dp:6, dm:7, temp:8, batt:9, cap:10, wh:11 };
+const FIELD_KEYS = Object.keys(FIELDS);
+const STAT_BLOCK_SIZE = 512;
 
 /* ══════════════ 数据源基类 ══════════════ */
 export class BaseSource {
@@ -144,7 +197,8 @@ export class BaseSource {
   }
   /** 时间轴归零（清零按钮用）：下一帧从 0 起，解除冻结，重新开始记录 */
   resetTimeline() {
-    this.t0 = 0;
+    this.t0 = null;
+    this._t0 = null;
     this.freezeStore = false;
     this.live = null;
     this._lastKeepT = null;
@@ -156,7 +210,7 @@ export class BaseSource {
     const iv = this.decimMs | 0;
     if (iv > 0) {
       if (this._lastKeepT == null) this._lastKeepT = rawT;
-      else if (rawT - this._lastKeepT < iv) return false;
+      else if (rawT >= this._lastKeepT && rawT - this._lastKeepT < iv) return false;
       this._lastKeepT = rawT;
     }
     return true;
@@ -179,7 +233,7 @@ export class AndroidSource extends BaseSource {
        初始化成 false，不靠 undefined 当 false 用。 */
     this._userHeld = false;
     this.timer = null;
-    this.t0 = 0;
+    this.t0 = null;
     this.total = 0;
     this.frames = [];                      // 最近原始帧（调试用）
     this.maxKeep = 400;
@@ -193,13 +247,13 @@ export class AndroidSource extends BaseSource {
     this.demo = null;
   }
 
-  async start() {
+  async start({ resume = false } = {}) {
     const R = this.R;
     /* ── 演示模式：完全绕开 USB（不 connect、不 startStream、不重连循环）── */
     if (this.demo) {
       if (!this.running) {
-        this.t0 = 0; this.freezeStore = false; this.live = null;
-        this._sessionReset();
+        if (!resume) { this.t0 = null; this._sessionReset(); }
+        this.freezeStore = false; this.live = null;
         this.running = true;
         /* ★ 2026-10-24 审核修复：stop() 有意不停泵（曲线冻结、数值继续走），
            所以「停止→开始」每一轮都会走到这里。原来只 clearInterval(this.retry)
@@ -231,10 +285,9 @@ export class AndroidSource extends BaseSource {
          停止期间堆积的旧帧 —— 否则重新开始后曲线"暂无数据"、数值卡读到空缓冲。
          ⚠ 必须以 running 为条件而不是 timer：停止后泵送仍在跑（曲线冻结、数值走 live），
          timer 一直存在，旧守卫 if (this.timer) return 会让会话重置被跳过。 */
-      this.t0 = 0;
+      if (!resume) { this.t0 = null; this._sessionReset(); }
       this.freezeStore = false;
       this.live = null;
-      this._sessionReset();
       try { this.R.pollFrames(); } catch {}
       this.running = true;
       /* ★ 2026-12-10（构建 187）：重开记录时把射频档位提回来。
@@ -308,7 +361,6 @@ export class AndroidSource extends BaseSource {
       list = this.demo ? this.demo() : JSON.parse(this.R.pollFrames() || '[]');
     } catch { return; }
     if (!list.length) return;
-    if (!this.t0) this.t0 = list[0].t;
     let pushed = 0;
     for (const f of list) {
       this.total++;
@@ -319,13 +371,12 @@ export class AndroidSource extends BaseSource {
         const pf = this.decodeProto(f.hex, f.t);
         if (pf) this.onProto(pf, f);
       }
-      /* 降采样：不在保留间隔内的帧只进调试缓冲、不进 store
-         （曲线/统计/采样点数/CSV 全部读 store，天然跟随记录速率） */
-      if (!this._accept(f.t)) continue;
-      const dec = this.decode(f.hex, this._mapT(f.t, this.t0), f.t);
+      // 先识别所有有效测量并积分；保存率只控制 store，不影响实时计量。
+      const dec = this.decode(f.hex, this._mapT(f.t, this.t0 ?? f.t), f.t);
       if (dec) {
-        if (this.freezeStore) this.live = dec;   // 停止记录：曲线冻结，最新帧供数值卡继续刷新
-        else { this.store.push(dec); pushed++; }
+        if (this.t0 == null) this.t0 = f.t;
+        this.live = dec;
+        if (!this.freezeStore && this._accept(f.t)) { this.store.push(dec); pushed++; }
       }
       else if (window.__ryken_log && (this._decFailN || 0) < 3) {
         const s = f.hex || '';
@@ -349,10 +400,9 @@ export class AndroidSource extends BaseSource {
 /* ══════════════ 4) 桥接源（PC 端 bridge.py + 浏览器） ══════════════ */
 export class BridgeSource extends BaseSource {
   constructor(store, url) { super(store); this.url = url; this.ws = null; this.probeMs = 4000; }
-  async start() {
+  async start({ resume = false } = {}) {
     return new Promise((resolve, reject) => {
-      this._sessionReset();
-      this._t0 = null;
+      if (!resume) { this._sessionReset(); this._t0 = null; }
       let ws;
       try { ws = new WebSocket(this.url); } catch (e) { reject(e); return; }
       this.ws = ws;
@@ -363,7 +413,7 @@ export class BridgeSource extends BaseSource {
       ws.onmessage = (ev) => {
         let msg; try { msg = JSON.parse(ev.data); } catch { return; }
         if (msg.type === 'frame') {
-          if (!this._t0) this._t0 = msg.data.t;
+          if (this._t0 == null) this._t0 = msg.data.t;
           if (this._accept(msg.data.t)) {
             msg.data.t = this._mapT(msg.data.t, this._t0);
             this.store.push(msg.data); this.onData(msg.data);
@@ -399,10 +449,10 @@ export class Recorder {
     this.running = false;
     this.points = 0;
   }
-  async start() {
+  async start({ resume = false } = {}) {
     if (this.running) return;
     this.source.onData = () => { this.points++; };
-    await this.source.start();
+    await this.source.start({ resume });
     this.running = true;
   }
   async stop() {

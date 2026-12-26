@@ -237,13 +237,13 @@ IAP 升级器与 `0:/RKX3.bin`、`FlashIAP.bin` 等字符串在 bin offset `0x81
 3. "回什么"不能作为安全性判据 —— 必须核对**写操作**
 
 **恢复**：官方固件 = `.tmp-fw2/RKX3.bin`（552,720 B，由 `RKX3V2.00.rar` 解出），
-拷进 IAP 盘 `E:` 刷回（E: 当前是空的，只有一个读不出来的 `Ready.TXT`）。
+拷进 IAP 盘刷回（该盘当前是空的，只有一个读不出来的 `Ready.TXT`）。
 
 ### 7.2 ★ IAP 模式其实是 U 盘（MSC），不是 HID
 
 ⚠⚠ **不是用户按键进的 —— 是本轮 CMD4 把设备打进去的**（用户 2026-10-12 08:00 亲自纠正）。
-设备此前从未进过 IAP：E 盘（RKX3IAP）的 `System Volume Information\IndexerVolumeGuid` 首次索引时间
-= **2026-10-12 07:46:32**，与 CMD4 那轮实测同一分钟（F 盘同一文件是 2026-03-07）。
+设备此前从未进过 IAP：RKX3IAP 盘的 `System Volume Information\IndexerVolumeGuid` 首次索引时间
+= **2026-10-12 07:46:32**，与 CMD4 那轮实测同一分钟（RKX3 盘同一文件是 2026-03-07）。
 屏幕显示 `HID IAP`，实测：
 
 | 模式 | VID:PID | 设备类 | 序列号 |
@@ -251,16 +251,16 @@ IAP 升级器与 `0:/RKX3.bin`、`FlashIAP.bin` 等字符串在 bin offset `0x81
 | 正常 | `2E3C : AF03` | HID | `XXXXXXXXXXXX` |
 | IAP | `2409 : 0926` | **USB 大容量存储** | `XXXXXXXXXXXX` |
 
-挂出两个盘：**E: RKX3IAP**（FAT 8.3 MB）+ **F: RKX3**（FAT 3.3 MB）。
+挂出两个盘：**RKX3IAP**（FAT 8.3 MB）+ **RKX3**（FAT 3.3 MB）。
 
 → 固件里那句 `HID IAP` 只是**界面文案**，真实升级通道是 **U 盘拷 bin**，
 不是"通过 HID 传固件"。这跟官方说明书"按住返回键插线 → 拷 bin 进 RKX3IAP"完全对上。
-→ 顺带回答了旧报告 §8 的待验证项：**`Ready.TXT` 就在 E: 盘根上**。
+→ 顺带回答了旧报告 §8 的待验证项：**`Ready.TXT` 就在 RKX3IAP 盘根上**。
 
-### 7.3 F 盘（RKX3）文件树实测 —— 坐实"只能走 U 盘模式"
+### 7.3 RKX3 盘文件树实测 —— 坐实"只能走 U 盘模式"
 
 ```
-F:\
+<RKX3_DRIVE>\
 ├── README.txt            4,442 B   （2026-08-29 做主题包时留下，非厂商文件）
 ├── logo\logo.bmp       115,272 B   240×240 / 16bpp / BI_BITFIELDS / RGB565 / offBits=70
 ├── logo\logoP.bmp      115,272 B

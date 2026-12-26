@@ -67,3 +67,4 @@ _plan_extract.mjs
 .workbuddy-ai/
 # ── 进度草稿：含真机 IP / 机型 / 本机网段 ──
 progress.md
+.dsh-ops/

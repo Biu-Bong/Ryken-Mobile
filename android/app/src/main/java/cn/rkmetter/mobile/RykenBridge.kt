@@ -88,6 +88,8 @@ class RykenBridge(private val ctx: Context) {
             o.put("ep", RykenUsb.curEp)
             o.put("lastSend", RykenUsb.lastSendInfo)
             o.put("productSn", RykenUsb.productSn)
+            o.put("model", RykenUsb.modelName)
+            o.put("temp", RykenUsb.lastTemp)
             o.put("fwVersion", RykenUsb.fwVersion)
             o.put("bcdDevice", RykenUsb.bcdDevice)
             o.put("readMode", RykenUsb.readMode)
@@ -182,18 +184,33 @@ class RykenBridge(private val ctx: Context) {
         return RykenUsb.probeResult + "\n-- " + RykenUsb.tryRequestRead()
     }
 
-    /** 重新打开设备（拔插后救急） */
+    /** 重新打开设备（拔插后救急）：放到后台线程执行，避免 close/join 阻塞 WebView JS 主线程 */
     @JavascriptInterface
     fun reconnect(): Boolean {
-        return try {
-            RykenUsb.close()
-            Thread.sleep(200)
-            val ok = RykenUsb.connect(ctx)
-            if (ok) RykenUsb.startStream()
-            ok
-        } catch (e: Exception) {
-            Log.w("RykenBridge", "reconnect: $e"); false
-        }
+        Thread {
+            try {
+                RykenUsb.close()
+                Thread.sleep(200)
+                val ok = RykenUsb.connect(ctx)
+                if (ok) RykenUsb.startStream()
+            } catch (e: Exception) {
+                Log.w("RykenBridge", "reconnect: $e")
+            }
+        }.also { it.isDaemon = true; it.start() }
+        return true
+    }
+
+    /** transport.js userReconnect() 调用的入口：USB 桥上与 reconnect 等价 */
+    @JavascriptInterface
+    fun autoConnect(): Boolean = reconnect()
+
+    /** 手动触发 USB 角色深度修复（root 重置 preferred_role=source + role none→host），后台执行防卡 UI */
+    @JavascriptInterface
+    fun fixUsbHostRole(): Boolean {
+        Thread {
+            try { RykenUsb.fixUsbHostRole() } catch (_: Exception) {}
+        }.also { it.isDaemon = true; it.start() }
+        return true
     }
 
     /**
@@ -684,6 +701,7 @@ class RykenBridge(private val ctx: Context) {
        生命周期：fileBegin → fileWrite/fileWriteB64 ×N → fileEnd（或 fileAbort 回滚）。 */
     private var outStream: OutputStream? = null
     private var outUri: Uri? = null
+    private var outFile: File? = null
     private var outPath: String = ""
 
     @JavascriptInterface
@@ -694,6 +712,7 @@ class RykenBridge(private val ctx: Context) {
                 val cv = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                     put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
                     put(MediaStore.MediaColumns.RELATIVE_PATH,
                         Environment.DIRECTORY_DOWNLOADS + "/RKMetter")
                 }
@@ -707,7 +726,13 @@ class RykenBridge(private val ctx: Context) {
             } else {
                 val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "RKMetter")
                 dir.mkdirs()
-                val f = File(dir, name)
+                var f = File(dir, name)
+                var suffix = 1
+                while (f.exists()) {
+                    val requested = File(name)
+                    f = File(dir, "${requested.nameWithoutExtension}-${suffix++}.${requested.extension}")
+                }
+                outFile = f
                 outStream = FileOutputStream(f)
                 outPath = f.absolutePath
             }
@@ -751,18 +776,27 @@ class RykenBridge(private val ctx: Context) {
     @JavascriptInterface
     fun fileEnd(): String {
         val path = outPath
+        val stream = outStream
+        if (stream == null || path.isBlank()) { fileAbort(); return "" }
         try {
-            outStream?.flush()
-            outStream?.close()
+            stream.flush()
+            stream.close()
+            if (Build.VERSION.SDK_INT >= 29) {
+                outUri?.let { uri ->
+                    val cv = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                    if (ctx.contentResolver.update(uri, cv, null, null) <= 0) {
+                        throw java.io.IOException("文件提交失败")
+                    }
+                }
+            }
         } catch (e: Exception) {
             Log.w("RykenBridge", "fileEnd: $e")
-            outStream = null
-            outUri = null
-            outPath = ""
+            fileAbort() // 保留 URI/File 到这里，回滚失败的收尾而非留下半成品
             return ""
         }
         outStream = null
         outUri = null
+        outFile = null
         outPath = ""
         return path
     }
@@ -773,7 +807,9 @@ class RykenBridge(private val ctx: Context) {
         try { outStream?.close() } catch (_: Exception) {}
         outStream = null
         try { outUri?.let { ctx.contentResolver.delete(it, null, null) } } catch (_: Exception) {}
+        try { outFile?.delete() } catch (_: Exception) {}
         outUri = null
+        outFile = null
         outPath = ""
     }
 
@@ -935,7 +971,7 @@ class RykenBridge(private val ctx: Context) {
                 Log.w("RykenBridge", "iapWriteBegin/del: $e")
             }
             /* ⚠ parent 必须是 **document URI**，不能直接把 treeUri 传进来 ——
-               传 treeUri 会抛 IllegalArgumentException: Invalid URI: .../tree/D366-1696%3A
+               传 treeUri 会抛 IllegalArgumentException: Invalid URI: .../tree/<VOLUME_UUID>%3A
                （2026-10-12 实测踩到；而且这个异常被吞成一句"无法创建文件（权限或空间不足）"，
                把排查方向完全带偏，所以本方法改成返回错误字符串而不是 Boolean）。 */
             val parent = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, dirId)

@@ -8,13 +8,17 @@ REM  换机器 / 换目录只要两步：
 REM    1) 装 JDK 17，设 JAVA_HOME
 REM    2) 装 Android SDK，设 ANDROID_HOME
 REM  Gradle 由工程自带的 wrapper 自动下载，不需要单独装。
-REM  （本机默认路径只是兜底，设了上面的环境变量就优先生效）
+REM  （按上面的环境变量定位工具链）
 REM ============================================================
 
 cd /d "%~dp0"
 
 REM ── 1. JDK ──────────────────────────────────────────────────
-if not defined JAVA_HOME set "JAVA_HOME=D:\AndroidDev\jdk\jdk-17.0.20.1+1"
+if not defined JAVA_HOME (
+  echo [X] 未设置 JAVA_HOME，请指向 JDK 17 后重试。
+  pause
+  exit /b 1
+)
 if not exist "%JAVA_HOME%\bin\javac.exe" (
   echo [X] 找不到 JDK: "%JAVA_HOME%"
   echo     请装 JDK 17 并设好环境变量 JAVA_HOME 再跑本脚本。
@@ -23,7 +27,11 @@ if not exist "%JAVA_HOME%\bin\javac.exe" (
 )
 
 REM ── 2. Android SDK ──────────────────────────────────────────
-if not defined ANDROID_HOME set "ANDROID_HOME=D:\AndroidDev\sdk"
+if not defined ANDROID_HOME (
+  echo [X] 未设置 ANDROID_HOME，请指向 Android SDK 后重试。
+  pause
+  exit /b 1
+)
 if not exist "%ANDROID_HOME%" (
   echo [X] 找不到 Android SDK: "%ANDROID_HOME%"
   echo     请装 Android SDK 并设好环境变量 ANDROID_HOME 再跑本脚本。
@@ -40,7 +48,6 @@ REM ── 3. Gradle ───────────────────�
 REM 优先用本机已装的 Gradle（快、离线可用）；没有才回落到工程自带的 wrapper。
 set "GRADLE_CMD="
 if defined GRADLE_BIN set "GRADLE_CMD=%GRADLE_BIN%"
-if not defined GRADLE_CMD if exist "D:\AndroidDev\gradle\gradle-8.11.1\bin\gradle.bat" set "GRADLE_CMD=D:\AndroidDev\gradle\gradle-8.11.1\bin\gradle.bat"
 if not defined GRADLE_CMD if exist "gradlew.bat" set "GRADLE_CMD=gradlew.bat"
 if not defined GRADLE_CMD (
   echo [X] 找不到 Gradle：本机没装、工程也没有 gradlew.bat。

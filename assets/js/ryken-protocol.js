@@ -92,24 +92,26 @@ function u16be(b, off) {
   return ((b[off] << 8) | b[off + 1]) & 0xffff;
 }
 
-/* ── 容量/能量积分状态（每次解码累积，断流 >2s 视为新会话清零）── */
-let _lastT = 0;
+/* ── 容量/能量积分状态（断流/时间回退仅重建锚点，显式 resetAccum 才清零）── */
+let _lastT = null;
 let _cap = 0;   // mAh
 let _wh = 0;    // Wh
 
 /** 清零按钮/新记录开始时重置容量能量统计 */
-export function resetAccum() { _lastT = 0; _cap = 0; _wh = 0; }
+export function resetAccum() { _lastT = null; _cap = 0; _wh = 0; }
 
 /**
  * 解码一帧为测量对象。
  * t    : store 时间轴上的映射时间（含墙钟偏移）
- * rawT : 设备原始时间戳（可选）。容量/能量积分器用它判会话连续性——
- *        否则「使用系统时间」切换时存量 t 整体平移，t < _lastT 会被误判成
- *        新会话，_cap/_wh 清零重积，曲线上容量/能量突跌（2026-10-12 审核修复）。
+ * rawT : 设备原始时间戳（可选）。积分使用它，切换显示时间轴不影响累计。
+ *        相邻有效测量间隔 >=2s 或时间回退时只更新锚点，不外推未知空档。
  * 返回 { t, vbus, ibus, pwr, cc1, cc2, dp, dm, temp, cap, wh }；
  * 信息帧/损坏帧返回 null。
  */
 export function decodeFrame(hex, t, rawT) {
+  if (typeof hex !== 'string' || !/^(?:[0-9a-f]{2}\s+)*[0-9a-f]{2}$/i.test(hex.trim())) return null;
+  const it = rawT ?? t;
+  if (!Number.isFinite(t) || !Number.isFinite(it)) return null;
   const b = parseHex(hex);
   const i = syncIndex(b);
   if (i < 0) return null;
@@ -147,10 +149,7 @@ export function decodeFrame(hex, t, rawT) {
 
   // 容量/能量：对电流、功率按时间积分（与官方 CSV 的 charge/energy 同义）
   // 积分用原始时间戳：切换相对/系统时间只平移显示轴，不打断积分
-  const it = (rawT == null) ? t : rawT;
-  if (it < _lastT || it - _lastT >= 2000) {
-    _cap = 0; _wh = 0;                     // 重连/长时间断流：新会话
-  } else if (it > _lastT) {
+  if (_lastT != null && it > _lastT && it - _lastT < 2000) {
     const dh = (it - _lastT) / 3600000;    // 小时
     _cap += ibus * 1000 * dh;              // A·h → mAh
     _wh += vbus * ibus * dh;               // W·h
